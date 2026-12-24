@@ -36,6 +36,7 @@ export class WorkBuddyAcpAdapter extends BaseWorkerAdapter {
     this.nextId = 1;
     this.startPromise = null;
     this.activeTextChunks = [];
+    this.activeLineBuffer = '';
     this.activeLogCb = null;
     this.activeSessionId = '';
     this.activeJobId = '';
@@ -212,7 +213,14 @@ export class WorkBuddyAcpAdapter extends BaseWorkerAdapter {
       if (upd.sessionUpdate === 'agent_message_chunk' && upd.content?.type === 'text') {
         const chunk = upd.content.text || '';
         this.activeTextChunks.push(chunk);
-        if (chunk.trim()) this.activeLogCb?.(chunk);
+        this.activeLineBuffer += chunk;
+        // 按换行符批量刷入直播流，避免每个 token 碎片单占一行时间戳
+        let nlIdx;
+        while ((nlIdx = this.activeLineBuffer.indexOf('\n')) !== -1) {
+          const line = this.activeLineBuffer.slice(0, nlIdx).trim();
+          this.activeLineBuffer = this.activeLineBuffer.slice(nlIdx + 1);
+          if (line) this.activeLogCb?.(line);
+        }
       } else if (upd.sessionUpdate === 'tool_call') {
         const title = upd.title || upd.toolCallId || 'tool';
         if (this.activeTaskInfo) {
@@ -371,6 +379,7 @@ export class WorkBuddyAcpAdapter extends BaseWorkerAdapter {
     this.currentJobIds.add(job.id);
     this.activeJobId = job.id;
     this.activeTextChunks = [];
+    this.activeLineBuffer = '';
     this.activeLogCb = ctx.onLog || null;
     this.status = 'running';
     ctx.onStatus?.();
@@ -389,6 +398,10 @@ export class WorkBuddyAcpAdapter extends BaseWorkerAdapter {
         { sessionId: sid, prompt: [{ type: 'text', text: job.prompt }] },
         timeoutMs
       );
+      if (this.activeLineBuffer.trim()) {
+        this.activeLogCb?.(this.activeLineBuffer.trim());
+        this.activeLineBuffer = '';
+      }
       this.authStatus = 'authenticated';
       this.lastError = '';
       return {
