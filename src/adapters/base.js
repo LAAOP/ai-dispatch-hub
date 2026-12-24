@@ -50,6 +50,8 @@ export class BaseWorkerAdapter {
     this.status = 'idle'; // idle | running | cooldown | quota_exhausted | error | offline
     this.activeJobs = 0;
     this.currentJobIds = new Set();
+    this.activeTaskInfo = null; // { jobId, title, caller, startedAt, lastAction }
+    this.loginHint = null; // { command, instructions }
     this.cooldownUntil = null;
     this.lastProbeAt = null;
     this.lastError = '';
@@ -149,6 +151,8 @@ export class BaseWorkerAdapter {
       status: derivedStatus,
       activeJobs: this.activeJobs,
       currentJobIds: [...this.currentJobIds],
+      activeTaskInfo: this.activeTaskInfo,
+      loginHint: this.loginHint,
       cooldownUntil: this.cooldownUntil,
       lastProbeAt: this.lastProbeAt,
       lastError: this.lastError,

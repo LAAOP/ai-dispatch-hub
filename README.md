@@ -85,14 +85,17 @@ DISPATCH_MCP_CALLER = "codex"
 }
 ```
 
-接入后，Antigravity 与 Codex 均获得 7 个原生 MCP 工具：
-- `dispatch_status` — 实时查看所有 AI 状态、登录态、模型与余额
-- `dispatch_task` — 自动按模式路由派活（支持异步与同步等待）
-- `dispatch_job` — 查看任务进度、实时日志与产出
+接入后，Antigravity 与 Codex 均获得 **10 个原生 MCP 工具**（详见 [AGENT_DISPATCH_SOP.md](./AGENT_DISPATCH_SOP.md)）：
+- `dispatch_status` — 派活前必查：实时查看老板当前费用模式、所有 AI 登录态、工位占用、模型与余额
+- `dispatch_task` — 派发单个任务（带 `cwd`、`allowedPrefixes` 越界白名单、`verifyCmd` 自动验收、`outputFile` 落盘）
+- `dispatch_batch` — 一键批量并发派活，自动按模式、并发槽与目录锁并行调度
+- `dispatch_batch_status` — 查询整批进度与每条子任务的结构化交付回执
+- `dispatch_followup` — 同会话追单返修（复用原 Worker 与 `sessionId` 上下文，10 秒精准修改）
+- `dispatch_job` — 查看单任务结构化交付回执（`changedFiles` 增删行数、`outOfScopeFiles`、`verify` 结果与尾部日志）
 - `dispatch_cancel` — 中止运行中或排队中的任务
-- `dispatch_set_mode` — 切换免费/免费优先/全开并发模式
+- `dispatch_set_mode` — 仅在用户明确要求时切换费用模式或预算
 - `dispatch_probe` — 立即刷新登录态与余额
-- `dispatch_dashboard_url` — 获取 Web 实时控制台地址
+- `dispatch_dashboard_url` — 获取老板实时监工大屏地址
 
 ---
 

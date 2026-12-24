@@ -83,6 +83,8 @@ test('MCP Server JSON-RPC 2.0 握手、工具发现与派活联调', async () =>
     const toolNames = list.result.tools.map((t) => t.name);
     assert.ok(toolNames.includes('dispatch_status'));
     assert.ok(toolNames.includes('dispatch_task'));
+    assert.ok(toolNames.includes('dispatch_batch'));
+    assert.ok(toolNames.includes('dispatch_followup'));
     assert.ok(toolNames.includes('dispatch_set_mode'));
 
     const modeRes = await callRpc(3, 'tools/call', {
@@ -94,12 +96,34 @@ test('MCP Server JSON-RPC 2.0 握手、工具发现与派活联调', async () =>
 
     const taskRes = await callRpc(4, 'tools/call', {
       name: 'dispatch_task',
-      arguments: { prompt: '写一行测试', wait: true },
+      arguments: { title: '测试单任务', prompt: '写一行测试', wait: true },
     });
     const jobPayload = JSON.parse(taskRes.result.content[0].text);
     assert.equal(jobPayload.status, 'succeeded');
-    assert.equal(jobPayload.caller, 'codex-test');
-    assert.equal(jobPayload.resultText, 'done:写一行测试');
+    assert.equal(jobPayload.deliveryReceipt.caller, 'codex-test');
+    assert.equal(jobPayload.deliveryReceipt.summaryText, 'done:写一行测试');
+
+    const batchRes = await callRpc(5, 'tools/call', {
+      name: 'dispatch_batch',
+      arguments: {
+        wait: true,
+        tasks: [
+          { title: '批量1', prompt: 'A' },
+          { title: '批量2', prompt: 'B' },
+        ],
+      },
+    });
+    const batchPayload = JSON.parse(batchRes.result.content[0].text);
+    assert.equal(batchPayload.done, true);
+    assert.equal(batchPayload.summary.succeeded, 2);
+
+    const followRes = await callRpc(6, 'tools/call', {
+      name: 'dispatch_followup',
+      arguments: { jobId: jobPayload.id, prompt: '再补一行注释', wait: true },
+    });
+    const followPayload = JSON.parse(followRes.result.content[0].text);
+    assert.equal(followPayload.status, 'succeeded');
+    assert.equal(followPayload.parentJobId, jobPayload.id);
   } finally {
     child.kill();
     server.close();

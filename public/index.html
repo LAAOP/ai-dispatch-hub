@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>AI Dispatch Hub · 全自动多 AI 派活与额度指挥台</title>
+    <title>AI Dispatch Hub · 老板实时监工与额度大屏</title>
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
@@ -11,8 +11,8 @@
       <div class="brand">
         <div class="brand-logo">⚡</div>
         <div>
-          <h1>AI Dispatch Hub</h1>
-          <p class="subtitle">解耦多 AI 全自动派活中枢 · Antigravity / Codex / CLI / Web 共享状态</p>
+          <h1>AI Dispatch Hub · 监工大屏</h1>
+          <p class="subtitle">Antigravity / Codex 自动派活 · 老板专享实时状态、额度与模式总控</p>
         </div>
         <span id="sseBadge" class="pill pill-muted">连接中...</span>
       </div>
@@ -28,145 +28,75 @@
           <button data-mode="all_available" class="mode-btn" title="免费工具 + 付费 API 全开，按能力并发派活">
             🚀 全开并发
           </button>
-          <button data-mode="pinned" class="mode-btn" title="仅在显式指定 Worker 时派发">
+          <button data-mode="pinned" class="mode-btn" title="仅响应主 AI 显式指定 Worker 的任务">
             🎯 指定模式
           </button>
         </div>
 
-        <button id="btnPause" class="btn btn-outline">⏸ 暂停派活</button>
-        <button id="btnProbe" class="btn btn-outline">🔄 刷新状态</button>
-        <button id="btnDeepProbe" class="btn btn-outline" title="实际发送轻量测试消息校验登录态">🩺 深度鉴权</button>
-        <button id="btnAddWorker" class="btn btn-primary">+ 新增 AI 工具</button>
+        <button id="btnPause" class="btn btn-outline">⏸ 紧急暂停</button>
+        <button id="btnProbe" class="btn btn-outline">🔄 刷新额度</button>
+        <button id="btnDeepProbe" class="btn btn-outline" title="发极短测试消息深度验证登录态">🩺 深度鉴权</button>
+        <button id="btnAddWorker" class="btn btn-outline">+ 新增 AI 工具</button>
+        <button id="btnOpenTestDispatch" class="btn btn-ghost" title="仅在手动冒烟测试时使用">🧪 测试派活</button>
       </div>
     </header>
 
     <main class="container">
-      <!-- 全局指标条 -->
+      <!-- 顶部全局指标条 -->
       <section class="metrics-bar">
         <div class="metric-card">
-          <div class="metric-label">可用 / 总工具</div>
+          <div class="metric-label">当前可派活 / 总工具</div>
           <div class="metric-value" id="metricWorkers">- / -</div>
         </div>
         <div class="metric-card">
-          <div class="metric-label">运行中 / 排队中</div>
+          <div class="metric-label">正在干活 / 排队等待</div>
           <div class="metric-value" id="metricRunning">0 / 0</div>
         </div>
         <div class="metric-card">
-          <div class="metric-label">今日完成 / 总派活</div>
+          <div class="metric-label">今日交付成功 / 总派活</div>
           <div class="metric-value" id="metricJobs">0 / 0</div>
         </div>
         <div class="metric-card">
-          <div class="metric-label">今日估算付费 / 日预算上限</div>
+          <div class="metric-label">今日付费消耗 / 日预算上限</div>
           <div class="metric-value-row">
             <span class="metric-value" id="metricBudget">¥0.00 / ¥20</span>
-            <button id="btnEditBudget" class="btn-mini">调整</button>
+            <button id="btnEditBudget" class="btn-mini">调预算</button>
           </div>
         </div>
         <div class="metric-card">
-          <div class="metric-label">工作区防覆盖写锁</div>
+          <div class="metric-label">同目录防覆盖写锁</div>
           <div class="metric-value" id="metricLocks">0 个目录锁定</div>
         </div>
       </section>
 
-      <!-- AI 工具状态卡片网格 -->
+      <!-- AI 工位实时状态大卡片 -->
       <section class="section">
         <div class="section-head">
-          <h2>AI 工具池与实时额度</h2>
-          <span class="hint" id="modeHint">当前策略说明加载中...</span>
+          <h2>AI 工位实时状态与额度池</h2>
+          <span class="hint" id="modeHint">当前策略加载中...</span>
         </div>
         <div id="workersGrid" class="workers-grid"></div>
       </section>
 
-      <!-- 下半区：实时派活台 + 任务流与日志 -->
-      <section class="workspace-split">
-        <!-- 实时派活表单 -->
-        <div class="panel">
-          <div class="panel-head">
-            <h2>实时派活</h2>
-            <span class="hint">可手动派发，或由 Antigravity / Codex 通过 MCP 自动派发</span>
+      <!-- 全宽实时派活流水线 & 交付直播间 -->
+      <section class="panel feed-panel">
+        <div class="panel-head">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+            <h2>实时派活流水线 & 交付直播间</h2>
+            <div class="filter-pills" id="callerFilter">
+              <button class="filter-btn active" data-caller="all">全部来源</button>
+              <button class="filter-btn" data-caller="antigravity">Antigravity</button>
+              <button class="filter-btn" data-caller="codex">Codex</button>
+              <button class="filter-btn" data-caller="other">其他/测试</button>
+            </div>
           </div>
-          <form id="dispatchForm" class="dispatch-form">
-            <div class="form-row">
-              <label>任务指令 (Prompt) *</label>
-              <textarea
-                id="inputPrompt"
-                rows="4"
-                placeholder="例如：在当前目录写一个单元测试脚本，或：把这份文档翻译为简体中文并提炼 5 条要点..."
-                required
-              ></textarea>
-            </div>
-
-            <div class="form-grid-2">
-              <div class="form-row">
-                <label>工作目录 (cwd)</label>
-                <input id="inputCwd" type="text" placeholder="留空默认中枢目录，写代码建议填目标仓库路径" />
-              </div>
-              <div class="form-row">
-                <label>任务类型</label>
-                <select id="inputTaskType">
-                  <option value="auto">自动识别 (auto)</option>
-                  <option value="code">写代码 / 改项目 (code)</option>
-                  <option value="text">纯文本分析 (text)</option>
-                  <option value="doc">写文档 / 整理资料 (doc)</option>
-                  <option value="translate">翻译润色 (translate)</option>
-                </select>
-              </div>
-            </div>
-
-            <div class="form-grid-2">
-              <div class="form-row">
-                <label>派发目标</label>
-                <select id="inputTargetWorker">
-                  <option value="">自动按当前模式路由</option>
-                </select>
-              </div>
-              <div class="form-row">
-                <label>本次模式覆盖</label>
-                <select id="inputModeOverride">
-                  <option value="">跟随全局模式</option>
-                  <option value="free_only">仅本次：纯免费模式</option>
-                  <option value="free_first">仅本次：免费优先</option>
-                  <option value="all_available">仅本次：全开并发</option>
-                </select>
-              </div>
-            </div>
-
-            <details class="advanced-box">
-              <summary>高级选项（自动验收命令 / 返修轮数 / 纯文本输出落盘）</summary>
-              <div class="form-grid-2" style="margin-top: 10px">
-                <div class="form-row">
-                  <label>自动验收命令 (verifyCmd)</label>
-                  <input id="inputVerifyCmd" type="text" placeholder="例如：npm test（失败将同会话自动返修）" />
-                </div>
-                <div class="form-row">
-                  <label>最大自动返修次数</label>
-                  <input id="inputMaxRepairs" type="number" min="0" max="5" value="2" />
-                </div>
-              </div>
-              <div class="form-row" style="margin-top: 8px">
-                <label>纯文本输出落盘文件 (outputFile，仅 API 模式有效)</label>
-                <input id="inputOutputFile" type="text" placeholder="例如：docs/summary.md" />
-              </div>
-            </details>
-
-            <div class="form-actions">
-              <button type="submit" class="btn btn-primary btn-lg">⚡ 立即派活</button>
-              <span id="dispatchMsg" class="form-msg"></span>
-            </div>
-          </form>
+          <span class="hint" id="jobCountHint">共 0 条派活记录</span>
         </div>
 
-        <!-- 任务队列与实时日志 -->
-        <div class="panel">
-          <div class="panel-head">
-            <h2>任务队列与实时日志</h2>
-            <span class="hint" id="jobCountHint">共 0 条记录</span>
-          </div>
-          <div class="jobs-layout">
-            <div id="jobsList" class="jobs-list"></div>
-            <div class="job-detail" id="jobDetail">
-              <div class="empty-state">点击左侧任意任务查看实时流式日志与交付结果</div>
-            </div>
+        <div class="feed-layout">
+          <div id="jobsList" class="jobs-list"></div>
+          <div id="jobDetail" class="job-detail">
+            <div class="empty-state">等待 Antigravity 或 Codex 派发任务，点击左侧任意工单即可实时监看执行动作、改动文件与验收结果</div>
           </div>
         </div>
       </section>
@@ -177,7 +107,7 @@
       <div class="modal-content">
         <div class="modal-head">
           <h3>新增自定义 AI 工具（OpenAI 兼容 API）</h3>
-          <button id="btnCloseModal" class="btn-mini">✕</button>
+          <button class="btn-mini js-close-modal" data-modal="addWorkerModal">✕</button>
         </div>
         <form id="addWorkerForm" class="dispatch-form">
           <div class="form-grid-2">
@@ -215,7 +145,7 @@
             </div>
             <div class="form-row">
               <label>或直接填写 API Key（仅存本地 data/）</label>
-              <input id="nwApiKey" type="password" placeholder="可选，本地不入 Git" />
+              <input id="nwApiKey" type="password" placeholder="可选，绝不入 Git" />
             </div>
           </div>
           <div class="form-grid-2">
@@ -231,6 +161,53 @@
           <div class="form-actions">
             <button type="submit" class="btn btn-primary">确认接入</button>
             <span id="nwMsg" class="form-msg"></span>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- 轻量测试派活弹窗（平时隐藏，不占监工大屏空间） -->
+    <div id="testDispatchModal" class="modal hidden" role="dialog" aria-modal="true">
+      <div class="modal-content">
+        <div class="modal-head">
+          <h3>🧪 临时测试派活（平时由 Antigravity / Codex 自动派发）</h3>
+          <button class="btn-mini js-close-modal" data-modal="testDispatchModal">✕</button>
+        </div>
+        <form id="dispatchForm" class="dispatch-form">
+          <div class="form-row">
+            <label>测试指令 (Prompt) *</label>
+            <textarea id="inputPrompt" rows="3" placeholder="例如：用一句话汇报你当前使用的模型与状态" required></textarea>
+          </div>
+          <div class="form-grid-2">
+            <div class="form-row">
+              <label>工作目录 (cwd)</label>
+              <input id="inputCwd" type="text" placeholder="留空默认中枢目录" />
+            </div>
+            <div class="form-row">
+              <label>任务类型</label>
+              <select id="inputTaskType">
+                <option value="auto">自动识别 (auto)</option>
+                <option value="code">写代码 (code)</option>
+                <option value="text">纯文本 (text)</option>
+                <option value="doc">写文档 (doc)</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-grid-2">
+            <div class="form-row">
+              <label>指定工具</label>
+              <select id="inputTargetWorker">
+                <option value="">自动按当前模式路由</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label>可选验收命令</label>
+              <input id="inputVerifyCmd" type="text" placeholder="例如：npm test" />
+            </div>
+          </div>
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary">⚡ 发送测试任务</button>
+            <span id="dispatchMsg" class="form-msg"></span>
           </div>
         </form>
       </div>

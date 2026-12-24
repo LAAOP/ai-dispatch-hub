@@ -39,6 +39,11 @@ export class WorkBuddyAcpAdapter extends BaseWorkerAdapter {
     this.activeLogCb = null;
     this.activeSessionId = '';
     this.activeJobId = '';
+    this.loginHint = {
+      command:
+        '$env:PATH = "$env:LOCALAPPDATA\\Programs\\DeepSeek Harness\\resources\\runtime\\primary-runtime\\dependencies\\node\\bin;$env:PATH"; npx -y @tencent-ai/codebuddy-code',
+      instructions: '请先退出右下角 WorkBuddy 桌面端，打开终端运行上述命令后执行 /logout 再 /login，发一句 hi 确认回复后 /exit 即可。',
+    };
     this.quota = {
       source: 'ledger_estimate',
       currency: '积分',
@@ -210,6 +215,9 @@ export class WorkBuddyAcpAdapter extends BaseWorkerAdapter {
         if (chunk.trim()) this.activeLogCb?.(chunk);
       } else if (upd.sessionUpdate === 'tool_call') {
         const title = upd.title || upd.toolCallId || 'tool';
+        if (this.activeTaskInfo) {
+          this.activeTaskInfo.lastAction = `执行工具: ${title}`;
+        }
         this.activeLogCb?.(`[tool] ${title}`);
       }
     }

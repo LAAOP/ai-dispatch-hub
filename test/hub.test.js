@@ -174,6 +174,33 @@ test('HTTP Server 核心 REST API 联调', async () => {
     }).then((r) => r.json());
     assert.equal(jobRes.job.status, 'succeeded');
     assert.equal(jobRes.job.resultText, 'echo:翻译你好');
+    assert.equal(jobRes.job.deliveryReceipt.ok, true);
+
+    // 批量并发派活测试
+    const batchRes = await fetch(`${base}/api/jobs/batch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        caller: 'antigravity',
+        wait: true,
+        tasks: [
+          { title: '子任务 A', prompt: '总结 A', taskType: 'text' },
+          { title: '子任务 B', prompt: '总结 B', taskType: 'text' },
+        ],
+      }),
+    }).then((r) => r.json());
+    assert.equal(batchRes.done, true);
+    assert.equal(batchRes.summary.succeeded, 2);
+
+    // 同会话追单返修测试
+    const followRes = await fetch(`${base}/api/jobs/${encodeURIComponent(jobRes.job.id)}/followup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: '把语气改得更正式', wait: true }),
+    }).then((r) => r.json());
+    assert.equal(followRes.job.status, 'succeeded');
+    assert.equal(followRes.job.parentJobId, jobRes.job.id);
+    assert.equal(followRes.job.resultText, 'echo:把语气改得更正式');
   } finally {
     server.close();
     await hub.shutdown();

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import EventEmitter from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 import {
   WorkerAuthError,
   WorkerQuotaError,
@@ -10,7 +11,7 @@ import {
 import { createWorkerAdapter } from '../adapters/registry.js';
 import { DispatchStore } from '../storage/store.js';
 import { redactSecrets } from '../utils/runtime.js';
-import { detectOutOfScopeFiles, getGitDirtyFiles, runVerifyCommand } from '../utils/verify.js';
+import { computeDeliveryDiff, getGitStatusMap, runVerifyCommand } from '../utils/verify.js';
 import { WorkspaceLockManager } from '../utils/workspace-lock.js';
 import {
   getEffectiveCostTier,
@@ -54,7 +55,7 @@ export class DispatchHub extends EventEmitter {
     }
     this.store.saveState();
 
-    // 恢复中断遗留的 running/queued 任务状态（上次进程退出时未跑完的标记为 cancelled）
+    // 恢复上次重启遗留的 running/queued 任务状态
     let repaired = false;
     for (const j of this.store.jobs) {
       if (j.status === 'running' || j.status === 'queued') {
@@ -111,7 +112,6 @@ export class DispatchHub extends EventEmitter {
 
   startBackgroundProbe() {
     if (this.probeTimer) return;
-    // 启动后延迟 500ms 跑首轮探活，之后按固定间隔静默刷新余额与登录态
     setTimeout(() => {
       this.probeAll({ verifyAuth: false }).catch(() => {});
     }, 500);
@@ -192,10 +192,7 @@ export class DispatchHub extends EventEmitter {
     for (const worker of this.workers.values()) {
       const snap = worker.getSnapshot(today.byWorker[worker.id] || null);
       snap.effectiveCostTier = getEffectiveCostTier(snap);
-      // 标注在当前全局模式下是否允许派活
-      const lockedByFreeMode =
-        this.mode === ROUTING_MODES.FREE_ONLY && snap.effectiveCostTier === 'paid';
-      snap.lockedByMode = lockedByFreeMode;
+      snap.lockedByMode = this.mode === ROUTING_MODES.FREE_ONLY && snap.effectiveCostTier === 'paid';
       out.push(snap);
     }
     return out;
@@ -217,7 +214,7 @@ export class DispatchHub extends EventEmitter {
       },
       todayStats: today,
       workers: this.getWorkerSnapshots(),
-      jobs: this.store.listJobs(50),
+      jobs: this.store.listJobs(60),
     };
   }
 
@@ -238,6 +235,27 @@ export class DispatchHub extends EventEmitter {
     this.emitSnapshot('workers_probed');
     this.#tickQueue();
     return this.getWorkerSnapshots();
+  }
+
+  /**
+   * 仅由用户在 Web 界面主动点击触发：打开本地登录终端窗口辅助重新登录
+   */
+  openWorkerLoginTerminal(workerId) {
+    const w = this.workers.get(workerId);
+    if (!w) throw new Error(`未找到 Worker: ${workerId}`);
+    if (!w.loginHint?.command) {
+      throw new Error(`${w.name} 暂不支持一键终端登录，请检查对应环境变量或配置`);
+    }
+    if (process.platform !== 'win32') {
+      return { ok: true, launched: false, command: w.loginHint.command };
+    }
+    const child = spawn(
+      'cmd.exe',
+      ['/c', 'start', '""', 'powershell.exe', '-NoExit', '-NoProfile', '-Command', w.loginHint.command],
+      { detached: true, stdio: 'ignore' }
+    );
+    child.unref();
+    return { ok: true, launched: true, command: w.loginHint.command };
   }
 
   updateWorkerConfig(workerId, patch = {}) {
@@ -267,6 +285,9 @@ export class DispatchHub extends EventEmitter {
       if (w.status === 'cooldown' || w.status === 'quota_exhausted' || w.status === 'error') {
         w.status = 'idle';
         w.lastError = '';
+      }
+      if (w.authStatus === 'need_login') {
+        w.authStatus = 'unknown';
       }
     }
 
@@ -329,7 +350,7 @@ export class DispatchHub extends EventEmitter {
   }
 
   /**
-   * 提交派活任务（可来自 Antigravity MCP / Codex MCP / CLI / Web UI）
+   * 提交单个派活任务
    */
   submitTask(input = {}) {
     const prompt = String(input.prompt || '').trim();
@@ -342,7 +363,10 @@ export class DispatchHub extends EventEmitter {
 
     const job = {
       id: jobId,
-      title: String(input.title || prompt.replace(/\s+/g, ' ').slice(0, 60)),
+      batchId: input.batchId ? String(input.batchId) : '',
+      parentJobId: input.parentJobId ? String(input.parentJobId) : '',
+      sessionId: input.sessionId ? String(input.sessionId) : '',
+      title: String(input.title || prompt.replace(/\s+/g, ' ').slice(0, 64)),
       prompt,
       systemPrompt: input.systemPrompt ? String(input.systemPrompt) : '',
       cwd,
@@ -365,7 +389,9 @@ export class DispatchHub extends EventEmitter {
       attempts: [],
       repairs: 0,
       verifyResult: null,
+      changedFiles: [],
       outOfScopeFiles: [],
+      deliveryReceipt: null,
       resultText: '',
       error: '',
       logs: [],
@@ -377,7 +403,6 @@ export class DispatchHub extends EventEmitter {
       finishedAt: null,
     };
 
-    // 预检：如果完全没有合规且未繁忙的 Worker（例如纯免费模式下免费池全未登录/不可用），仍给出即时提示或直接失败
     const check = selectWorker(this.getWorkerSnapshots(), {
       mode: job.mode,
       taskType: job.taskType,
@@ -387,12 +412,11 @@ export class DispatchHub extends EventEmitter {
     });
 
     if (!check.selected && !check.hasBusyCandidate) {
-      const reasonSummary = check.reasons
-        .map((r) => `${r.name}: ${r.reason}`)
-        .join('；');
+      const reasonSummary = check.reasons.map((r) => `${r.name}: ${r.reason}`).join('；');
       job.status = 'failed';
       job.error = `当前模式下无可用 Worker (${job.mode}) — ${reasonSummary}`;
       job.finishedAt = new Date().toISOString();
+      job.deliveryReceipt = this.#buildDeliveryReceipt(job);
       this.store.upsertJob(job);
       this.emitSnapshot('job_updated');
       return job;
@@ -403,6 +427,88 @@ export class DispatchHub extends EventEmitter {
     this.emitSnapshot('job_queued');
     this.#tickQueue();
     return this.store.getJob(job.id);
+  }
+
+  /**
+   * 批量并发拆单派活（主 AI 一次打包多个独立子任务，由中枢按模式与写锁并发调度）
+   */
+  submitBatch({ tasks = [], caller = 'mcp-client', mode, cwd } = {}) {
+    if (!Array.isArray(tasks) || tasks.length === 0) {
+      throw new Error('tasks 必须是非空任务数组');
+    }
+    if (tasks.length > 20) {
+      throw new Error('单批最多提交 20 个子任务');
+    }
+    const batchId = `batch-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
+    const jobs = tasks.map((t, idx) =>
+      this.submitTask({
+        ...t,
+        title: t.title || `[${idx + 1}/${tasks.length}] ${String(t.prompt || '').replace(/\s+/g, ' ').slice(0, 50)}`,
+        cwd: t.cwd || cwd || this.rootDir,
+        mode: t.mode || mode,
+        caller: t.caller || caller,
+        batchId,
+      })
+    );
+    return { batchId, jobs };
+  }
+
+  getBatch(batchId) {
+    const jobs = this.store.jobs.filter((j) => j.batchId === batchId);
+    const total = jobs.length;
+    const succeeded = jobs.filter((j) => j.status === 'succeeded').length;
+    const failed = jobs.filter((j) => j.status === 'failed').length;
+    const cancelled = jobs.filter((j) => j.status === 'cancelled').length;
+    const pending = total - succeeded - failed - cancelled;
+    return {
+      batchId,
+      done: total > 0 && pending === 0,
+      summary: { total, succeeded, failed, cancelled, pending },
+      jobs: jobs.map((j) => ({
+        id: j.id,
+        title: j.title,
+        status: j.status,
+        assignedWorker: j.assignedWorker,
+        deliveryReceipt: j.deliveryReceipt || this.#buildDeliveryReceipt(j),
+      })),
+    };
+  }
+
+  async waitForBatch(batchId, timeoutMs = 900_000) {
+    const jobs = this.store.jobs.filter((j) => j.batchId === batchId);
+    await Promise.all(jobs.map((j) => this.waitForJob(j.id, timeoutMs).catch(() => null)));
+    return this.getBatch(batchId);
+  }
+
+  /**
+   * 同会话追单 / 精准返修：复用原任务的 Worker、sessionId、cwd 与白名单
+   */
+  followupJob(parentJobId, input = {}) {
+    const parent = this.store.getJob(parentJobId);
+    if (!parent) throw new Error(`未找到原任务: ${parentJobId}`);
+    if (!parent.assignedWorker) throw new Error(`原任务 ${parentJobId} 尚未分配给任何 Worker，无法追单`);
+
+    const prompt = String(input.prompt || '').trim();
+    if (!prompt) throw new Error('追单指令 prompt 不能为空');
+
+    return this.submitTask({
+      title: input.title || `追单返修 → ${parent.title.slice(0, 42)}`,
+      prompt,
+      cwd: input.cwd || parent.cwd,
+      taskType: parent.taskType,
+      mode: input.mode || parent.mode,
+      targetWorker: parent.assignedWorker,
+      model: input.model || parent.modelUsed || parent.model,
+      verifyCmd: input.verifyCmd !== undefined ? input.verifyCmd : parent.verifyCmd,
+      maxRepairs: input.maxRepairs !== undefined ? input.maxRepairs : parent.maxRepairs,
+      allowedPrefixes: input.allowedPrefixes || parent.allowedPrefixes,
+      outputFile: input.outputFile || parent.outputFile,
+      timeoutSec: input.timeoutSec || parent.timeoutSec,
+      caller: input.caller || parent.caller,
+      parentJobId: parent.id,
+      sessionId: parent.sessionId || '',
+      allowPaidOverride: input.allowPaidOverride ?? parent.allowPaidOverride,
+    });
   }
 
   getJob(jobId) {
@@ -447,8 +553,9 @@ export class DispatchHub extends EventEmitter {
     if (job.status === 'queued') {
       this.queue = this.queue.filter((id) => id !== jobId);
       job.status = 'cancelled';
-      job.error = '任务在排队阶段被用户取消';
+      job.error = '任务在排队阶段被取消';
       job.finishedAt = new Date().toISOString();
+      job.deliveryReceipt = this.#buildDeliveryReceipt(job);
       this.store.upsertJob(job);
       this.#notifyWaiters(job);
       this.emitSnapshot('job_cancelled');
@@ -458,10 +565,14 @@ export class DispatchHub extends EventEmitter {
     if (job.status === 'running' && job.assignedWorker) {
       const worker = this.workers.get(job.assignedWorker);
       await worker?.cancel(jobId);
+      if (worker && worker.activeTaskInfo?.jobId === jobId) {
+        worker.activeTaskInfo = null;
+      }
       this.lockManager.release(job.cwd, jobId);
       job.status = 'cancelled';
       job.error = '任务在执行中被手动中止';
       job.finishedAt = new Date().toISOString();
+      job.deliveryReceipt = this.#buildDeliveryReceipt(job);
       this.#appendJobLog(job, '[HUB] 任务已收到取消指令并终止');
       this.store.upsertJob(job);
       this.#notifyWaiters(job);
@@ -473,13 +584,59 @@ export class DispatchHub extends EventEmitter {
     return job;
   }
 
-  #appendJobLog(job, rawLine) {
+  #appendJobLog(job, rawLine, worker = null) {
     const clean = redactSecrets(String(rawLine || '')).slice(0, 1200);
     if (!clean) return;
     const entry = `[${new Date().toLocaleTimeString('zh-CN', { hour12: false })}] ${clean}`;
     job.logs.push(entry);
     if (job.logs.length > 200) job.logs = job.logs.slice(-200);
+    if (worker && worker.activeTaskInfo?.jobId === job.id) {
+      const firstLine = clean.split(/\r?\n/)[0].slice(0, 110);
+      if (firstLine) worker.activeTaskInfo.lastAction = firstLine;
+    }
     this.emitJobLog(job.id, entry);
+  }
+
+  #buildDeliveryReceipt(job, diffInfo = null) {
+    const startedMs = job.startedAt ? Date.parse(job.startedAt) : Date.parse(job.createdAt);
+    const finishedMs = job.finishedAt ? Date.parse(job.finishedAt) : Date.now();
+    const durationSec = Math.max(0, Number(((finishedMs - startedMs) / 1000).toFixed(1)));
+    const changedFiles = diffInfo ? diffInfo.changedFiles : job.changedFiles || [];
+    const outOfScopeFiles = diffInfo ? diffInfo.outOfScopeFiles : job.outOfScopeFiles || [];
+
+    return {
+      jobId: job.id,
+      batchId: job.batchId || undefined,
+      parentJobId: job.parentJobId || undefined,
+      ok: job.status === 'succeeded',
+      status: job.status,
+      caller: job.caller,
+      workerId: job.assignedWorker || '',
+      workerName: job.assignedWorkerName || '',
+      modelUsed: job.modelUsed || job.model || '',
+      sessionId: job.sessionId || '',
+      canFollowup: Boolean(job.assignedWorker && ['succeeded', 'failed'].includes(job.status)),
+      durationSec,
+      repairs: job.repairs || 0,
+      tokensIn: job.tokensIn || 0,
+      tokensOut: job.tokensOut || 0,
+      estimatedCostCny: job.estimatedCostCny || 0,
+      changedFiles,
+      totalAdditions: diffInfo ? diffInfo.totalAdditions : changedFiles.reduce((s, f) => s + (f.additions || 0), 0),
+      totalDeletions: diffInfo ? diffInfo.totalDeletions : changedFiles.reduce((s, f) => s + (f.deletions || 0), 0),
+      outOfScopeFiles,
+      verify: job.verifyResult
+        ? {
+            skipped: Boolean(job.verifyResult.skipped),
+            ok: Boolean(job.verifyResult.ok),
+            exitCode: job.verifyResult.exitCode,
+            outputSummary: String(job.verifyResult.output || '').slice(0, 600),
+          }
+        : null,
+      outputFile: job.outputFile || '',
+      error: job.error || '',
+      summaryText: String(job.resultText || '').slice(0, 1400),
+    };
   }
 
   #tickQueue() {
@@ -508,6 +665,7 @@ export class DispatchHub extends EventEmitter {
           job.status = 'failed';
           job.error = `无可用 Worker 接管此任务 (${job.mode}) — ${reasonSummary}`;
           job.finishedAt = new Date().toISOString();
+          job.deliveryReceipt = this.#buildDeliveryReceipt(job);
           this.store.upsertJob(job);
           this.#notifyWaiters(job);
           this.emitSnapshot('job_failed');
@@ -518,12 +676,10 @@ export class DispatchHub extends EventEmitter {
       const worker = this.workers.get(decision.selected.id);
       const needsLock = Boolean(job.requiresWriteLock && worker.adapter !== 'openai-api');
       if (needsLock && !this.lockManager.acquire(job.cwd, { jobId: job.id, workerId: worker.id })) {
-        // 同目录已有另一个写代码 AI 在干活，继续排队等待释放锁
         remaining.push(jobId);
         continue;
       }
 
-      // 立刻异步启动执行
       this.#runJobOnWorker(job, worker, needsLock).catch(() => {});
     }
 
@@ -535,18 +691,28 @@ export class DispatchHub extends EventEmitter {
     job.assignedWorker = worker.id;
     job.assignedWorkerName = worker.name;
     if (!job.startedAt) job.startedAt = new Date().toISOString();
+
+    worker.activeTaskInfo = {
+      jobId: job.id,
+      title: job.title,
+      caller: job.caller,
+      startedAt: job.startedAt,
+      lastAction: '初始化执行环境...',
+    };
+
     this.#appendJobLog(
       job,
-      `[HUB] 已派发给 ${worker.name} (mode=${job.mode}, tier=${getEffectiveCostTier(worker.getSnapshot())}, model=${job.model || worker.model || 'default'})`
+      `[HUB] ${job.caller} → ${worker.name} (mode=${job.mode}, tier=${getEffectiveCostTier(worker.getSnapshot())}, model=${job.model || worker.model || 'default'}${job.sessionId ? `, reuseSession=${job.sessionId}` : ''})`,
+      worker
     );
     this.store.upsertJob(job);
     this.emitSnapshot('job_started');
 
-    const dirtyBefore = job.allowedPrefixes.length > 0 ? getGitDirtyFiles(job.cwd) : new Set();
+    const beforeStatusMap = getGitStatusMap(job.cwd);
 
     try {
       const execResult = await worker.execute(job, {
-        onLog: (line) => this.#appendJobLog(job, line),
+        onLog: (line) => this.#appendJobLog(job, line, worker),
         onStatus: () => this.emitSnapshot('worker_status'),
       });
 
@@ -554,27 +720,31 @@ export class DispatchHub extends EventEmitter {
 
       job.resultText = execResult.text || '';
       job.modelUsed = execResult.modelUsed || job.model || worker.model || '';
+      if (execResult.sessionId) job.sessionId = execResult.sessionId;
       job.tokensIn += execResult.tokensIn || 0;
       job.tokensOut += execResult.tokensOut || 0;
       job.estimatedCostCny = Number((job.estimatedCostCny + (execResult.estimatedCostCny || 0)).toFixed(6));
 
       // 自动验收 + 同会话返修闭环
-      let sessionId = execResult.sessionId || '';
       let verify = runVerifyCommand(job.verifyCmd, job.cwd);
       job.verifyResult = verify;
 
       while (!verify.ok && job.repairs < job.maxRepairs && job.status === 'running') {
         job.repairs += 1;
-        this.#appendJobLog(job, `[VERIFY] 验收未通过 (exit=${verify.exitCode})，发起第 ${job.repairs}/${job.maxRepairs} 轮自动返修...`);
+        this.#appendJobLog(
+          job,
+          `[VERIFY] 验收未通过 (exit=${verify.exitCode})，发起第 ${job.repairs}/${job.maxRepairs} 轮自动返修...`,
+          worker
+        );
         const repairPrompt = `刚才的任务未通过自动验收命令（${job.verifyCmd}），请根据以下报错精确修复，不要改动无关文件：\n\n${verify.output.slice(0, 4000)}`;
         const repairRes = await worker.execute(
-          { ...job, prompt: repairPrompt, sessionId },
+          { ...job, prompt: repairPrompt, sessionId: job.sessionId },
           {
-            onLog: (line) => this.#appendJobLog(job, line),
+            onLog: (line) => this.#appendJobLog(job, line, worker),
             onStatus: () => this.emitSnapshot('worker_status'),
           }
         );
-        if (repairRes.sessionId) sessionId = repairRes.sessionId;
+        if (repairRes.sessionId) job.sessionId = repairRes.sessionId;
         if (repairRes.text) job.resultText = repairRes.text;
         job.tokensIn += repairRes.tokensIn || 0;
         job.tokensOut += repairRes.tokensOut || 0;
@@ -583,26 +753,34 @@ export class DispatchHub extends EventEmitter {
         job.verifyResult = verify;
       }
 
-      if (job.allowedPrefixes.length > 0) {
-        const dirtyAfter = getGitDirtyFiles(job.cwd);
-        job.outOfScopeFiles = detectOutOfScopeFiles(dirtyBefore, dirtyAfter, job.allowedPrefixes);
-        if (job.outOfScopeFiles.length > 0) {
-          this.#appendJobLog(job, `[SCOPE WARN] 检测到白名单外改动: ${job.outOfScopeFiles.join(', ')}`);
-        }
+      // 计算结构化 Git Diff 回执
+      const diffInfo = computeDeliveryDiff(job.cwd, beforeStatusMap, {
+        allowedPrefixes: job.allowedPrefixes,
+        outputFile: job.outputFile,
+      });
+      job.changedFiles = diffInfo.changedFiles;
+      job.outOfScopeFiles = diffInfo.outOfScopeFiles;
+      if (job.outOfScopeFiles.length > 0) {
+        this.#appendJobLog(job, `[SCOPE WARN] 检测到白名单外改动: ${job.outOfScopeFiles.join(', ')}`, worker);
       }
 
       if (!verify.ok) {
         job.status = 'failed';
         job.error = `自动验收失败 (已返修 ${job.repairs} 轮): ${verify.output.slice(0, 500)}`;
-        this.#appendJobLog(job, `[VERIFY FAIL] ${job.error}`);
+        this.#appendJobLog(job, `[VERIFY FAIL] ${job.error}`, worker);
       } else {
         job.status = 'succeeded';
         job.error = '';
-        this.#appendJobLog(job, `[HUB] 任务完成 (repairs=${job.repairs})`);
+        this.#appendJobLog(
+          job,
+          `[HUB] 交付完成 | 改动文件=${diffInfo.changedFiles.length} (+${diffInfo.totalAdditions}/-${diffInfo.totalDeletions}) | 返修=${job.repairs}`,
+          worker
+        );
       }
 
       job.attempts.push({ workerId: worker.id, ok: job.status === 'succeeded', at: new Date().toISOString() });
       job.finishedAt = new Date().toISOString();
+      job.deliveryReceipt = this.#buildDeliveryReceipt(job, diffInfo);
       this.store.upsertJob(job);
       this.store.recordJobCompletion({
         workerId: worker.id,
@@ -618,9 +796,8 @@ export class DispatchHub extends EventEmitter {
 
       const msg = redactSecrets(err?.message || String(err));
       job.attempts.push({ workerId: worker.id, ok: false, error: msg, at: new Date().toISOString() });
-      this.#appendJobLog(job, `[ERROR/${worker.id}] ${msg}`);
+      this.#appendJobLog(job, `[ERROR/${worker.id}] ${msg}`, worker);
 
-      // 若是 401 / 额度耗尽 / 429 限流，尝试按模式策略自动故障转移给下一个可用 Worker
       const isFailoverable =
         err instanceof WorkerAuthError ||
         err instanceof WorkerQuotaError ||
@@ -637,10 +814,7 @@ export class DispatchHub extends EventEmitter {
         });
 
         if (nextDecision.selected || nextDecision.hasBusyCandidate) {
-          this.#appendJobLog(
-            job,
-            `[FAILOVER] ${worker.name} 不可用，重新入队自动故障转移 (mode=${job.mode})...`
-          );
+          this.#appendJobLog(job, `[FAILOVER] ${worker.name} 不可用，自动故障转移 (mode=${job.mode})...`);
           job.status = 'queued';
           job.assignedWorker = '';
           job.assignedWorkerName = '';
@@ -654,12 +828,17 @@ export class DispatchHub extends EventEmitter {
       job.status = 'failed';
       job.error = msg;
       job.finishedAt = new Date().toISOString();
+      job.deliveryReceipt = this.#buildDeliveryReceipt(job);
       this.store.upsertJob(job);
       this.store.recordJobCompletion({ workerId: worker.id, ok: false });
       this.#notifyWaiters(job);
       this.emitSnapshot('job_failed');
     } finally {
+      if (worker.activeTaskInfo?.jobId === job.id) {
+        worker.activeTaskInfo = null;
+      }
       if (holdsLock) this.lockManager.release(job.cwd, job.id);
+      this.emitSnapshot('worker_status');
       setImmediate(() => this.#tickQueue());
     }
   }

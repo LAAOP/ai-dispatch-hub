@@ -126,25 +126,45 @@ export function createHubHttpServer(hub, { publicDir } = {}) {
         return sendJson(res, 201, { worker });
       }
 
-      // 单个 Worker 操作（更新配置、单独探活、删除自定义）
-      const workerMatch = pathname.match(/^\/api\/workers\/([^/]+)(\/probe)?$/);
+      // 单个 Worker 操作（更新配置、单独探活、打开登录终端、删除自定义）
+      const workerMatch = pathname.match(/^\/api\/workers\/([^/]+)(\/probe|\/open-login)?$/);
       if (workerMatch) {
         const workerId = decodeURIComponent(workerMatch[1]);
-        const isProbe = Boolean(workerMatch[2]);
-        if (method === 'POST' && isProbe) {
+        const sub = workerMatch[2] || '';
+        if (method === 'POST' && sub === '/probe') {
           const body = await readJsonBody(req);
           const worker = await hub.probeWorker(workerId, { verifyAuth: Boolean(body.verifyAuth) });
           return sendJson(res, 200, { worker });
         }
-        if (method === 'PATCH' && !isProbe) {
+        if (method === 'POST' && sub === '/open-login') {
+          const result = hub.openWorkerLoginTerminal(workerId);
+          return sendJson(res, 200, result);
+        }
+        if (method === 'PATCH' && !sub) {
           const body = await readJsonBody(req);
           const worker = hub.updateWorkerConfig(workerId, body);
           return sendJson(res, 200, { worker });
         }
-        if (method === 'DELETE' && !isProbe) {
+        if (method === 'DELETE' && !sub) {
           const result = await hub.removeCustomWorker(workerId);
           return sendJson(res, 200, result);
         }
+      }
+
+      // 批量任务提交与批次查询
+      if (method === 'POST' && pathname === '/api/jobs/batch') {
+        const body = await readJsonBody(req);
+        const batch = hub.submitBatch(body);
+        if (body.wait) {
+          const summary = await hub.waitForBatch(batch.batchId, (body.timeoutSec || 900) * 1000);
+          return sendJson(res, 200, summary);
+        }
+        return sendJson(res, 202, batch);
+      }
+      const batchMatch = pathname.match(/^\/api\/batches\/([^/]+)$/);
+      if (batchMatch && method === 'GET') {
+        const batchId = decodeURIComponent(batchMatch[1]);
+        return sendJson(res, 200, hub.getBatch(batchId));
       }
 
       // 任务列表 / 提交新任务
@@ -162,19 +182,28 @@ export function createHubHttpServer(hub, { publicDir } = {}) {
         return sendJson(res, 202, { job });
       }
 
-      // 单个任务查询 / 取消
-      const jobMatch = pathname.match(/^\/api\/jobs\/([^/]+)(\/cancel)?$/);
+      // 单个任务查询 / 取消 / 同会话追单返修
+      const jobMatch = pathname.match(/^\/api\/jobs\/([^/]+)(\/cancel|\/followup)?$/);
       if (jobMatch) {
         const jobId = decodeURIComponent(jobMatch[1]);
-        const isCancel = Boolean(jobMatch[2]);
-        if (method === 'GET' && !isCancel) {
+        const sub = jobMatch[2] || '';
+        if (method === 'GET' && !sub) {
           const job = hub.getJob(jobId);
           if (!job) return sendJson(res, 404, { error: '任务不存在' });
           return sendJson(res, 200, { job });
         }
-        if (method === 'POST' && isCancel) {
+        if (method === 'POST' && sub === '/cancel') {
           const job = await hub.cancelJob(jobId);
           return sendJson(res, 200, { job });
+        }
+        if (method === 'POST' && sub === '/followup') {
+          const body = await readJsonBody(req);
+          const job = hub.followupJob(jobId, body);
+          if (body.wait) {
+            const finished = await hub.waitForJob(job.id, (body.timeoutSec || 600) * 1000);
+            return sendJson(res, 200, { job: finished });
+          }
+          return sendJson(res, 202, { job });
         }
       }
 
