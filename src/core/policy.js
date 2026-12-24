@@ -163,10 +163,11 @@ export function selectWorker(workerSnapshots, options = {}) {
     if (taskType === 'code') {
       return (caps.has('agent') ? 80 : 0) + (caps.has('code') ? 40 : 0);
     }
-    // 纯文本 / 文档 / 翻译 / 分析任务：在 all_available 模式下高并发 API 优先承接，把稀缺 Agent 并发槽留给写代码
+    // 纯文本 / 文档 / 翻译 / 分析任务：同费用层级下高并发 API 优先承接，把稀缺 Agent 并发槽留给写代码
     if (['text', 'doc', 'translate', 'analyze'].includes(taskType)) {
       const isApi = w.adapter === 'openai-api';
-      return (caps.has(taskType) ? 40 : 0) + (mode === ROUTING_MODES.ALL_AVAILABLE && isApi ? 100 : 0);
+      const apiBonus = mode === ROUTING_MODES.ALL_AVAILABLE ? 100 : 60;
+      return (caps.has(taskType) ? 40 : 0) + (isApi ? apiBonus : 0);
     }
     return 0;
   };

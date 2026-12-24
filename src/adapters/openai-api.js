@@ -20,6 +20,8 @@ export class OpenAiApiAdapter extends BaseWorkerAdapter {
     this.baseUrl = (config.baseUrl || 'https://api.deepseek.com/v1').replace(/\/+$/, '');
     this.apiKeyEnv = config.apiKeyEnv || '';
     this.balanceUrl = config.balanceUrl || '';
+    this.modelFilter = config.modelFilter || 'all'; // 'all' | 'chat'
+    this.quotaLabel = config.quotaLabel || '';
     this.controllers = new Map();
     // 默认单价估算（CNY / 1M tokens，仅作账本参考；DeepSeek V3/Chat 近似值）
     this.pricePer1MInputCny = Number.isFinite(config.pricePer1MInputCny) ? config.pricePer1MInputCny : 2.0;
@@ -97,17 +99,32 @@ export class OpenAiApiAdapter extends BaseWorkerAdapter {
         if (this.activeJobs === 0) this.status = 'idle';
         this.lastError = '';
         const json = await resp.json().catch(() => null);
-        if (Array.isArray(json?.data) && json.data.length > 0 && this.availableModels.length <= 1) {
-          this.availableModels = json.data.slice(0, 30).map((m) => ({
-            id: m.id,
-            label: m.id,
-            isFree: this.costTier === 'free' || /:free$/i.test(m.id),
-          }));
+        if (Array.isArray(json?.data) && json.data.length > 0) {
+          const nonChatRe =
+            /(?:^|[-_/])(3d|video|image|speech|tts|asr|music|embedding|rigging|dubbing|realtime|simulmt|humanactor|previs|panorama|world2|texture|polygen|uv|motion|retopology|smartsegment|voice|indextts|vision-video)(?:$|[-_/0-9.])/i;
+          let list = json.data.filter((m) => !m.status || m.status === 'online');
+          if (this.modelFilter === 'chat') {
+            list = list.filter((m) => !nonChatRe.test(String(m.id || '')));
+          }
+          if (list.length > 0) {
+            this.availableModels = list.slice(0, 60).map((m) => ({
+              id: m.id,
+              label: m.name && m.name !== m.id ? `${m.id} (${m.name})` : m.id,
+              isFree: this.costTier === 'free' || this.costTier === 'granted' || /:free$/i.test(m.id),
+            }));
+          }
         }
+        const defaultLabel =
+          this.quotaLabel ||
+          (this.costTier === 'free'
+            ? '免费 API 通道'
+            : this.costTier === 'granted'
+            ? '官方赠送额度池'
+            : 'API 连通（按量计费）');
         this.quota = {
           ...this.quota,
-          source: this.costTier === 'free' ? 'ledger_estimate' : this.quota.source,
-          label: this.costTier === 'free' ? '免费 API 通道' : 'API 连通（按量计费）',
+          source: this.costTier === 'free' || this.costTier === 'granted' ? 'ledger_estimate' : this.quota.source,
+          label: `${defaultLabel} · 已载入 ${this.availableModels.length} 个在线模型`,
           updatedAt: new Date().toISOString(),
         };
       } else {

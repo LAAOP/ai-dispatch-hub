@@ -16,37 +16,37 @@
       "capabilities": ["code", "agent", "text", "doc"],
       "model": "deepseek-v4.1-flash",
       "freeModel": "hy4.1-flash",
-      "notes": "单进程常驻 ACP 长连接，支持官方免费积分与零积分模型；请勿与 WorkBuddy 桌面端同账号并发互踢。"
+      "notes": "单进程常驻 ACP 长连接，负责写代码与本地工程操作；支持官方免费积分与零积分模型。"
+    },
+    {
+      "id": "tencent-tokenhub",
+      "name": "腾讯 TokenHub (免费赠送池)",
+      "adapter": "openai-api",
+      "enabled": true,
+      "costTier": "granted",
+      "priority": 90,
+      "maxConcurrency": 4,
+      "capabilities": ["text", "doc", "translate", "analyze", "code-snippet"],
+      "model": "deepseek-v4.1-flash-1214",
+      "baseUrl": "https://tokenhub.tencentmaas.com/v1",
+      "apiKeyEnv": "TENCENT_TOKENHUB_API_KEY",
+      "modelFilter": "chat",
+      "quotaLabel": "官方赠送免费 Token 池",
+      "notes": "聚合混元 Hy4、DeepSeek-V4.1/Pro、GLM-5.4、Kimi-K3.1、MiniMax-M4、Step-5 等二十余款在线模型；高并发承接分析/文档/翻译/轻量代码任务。"
     },
     {
       "id": "dsh-headless",
-      "name": "DSH (DeepSeek Harness)",
+      "name": "DSH (DeepSeek)",
       "adapter": "dsh-headless",
       "enabled": true,
       "costTier": "paid",
       "priority": 75,
       "maxConcurrency": 2,
-      "capabilities": ["code", "agent", "text", "doc"],
+      "capabilities": ["code", "agent", "text", "doc", "translate", "analyze"],
       "model": "deepseek-chat",
       "apiKeyEnv": "DEEPSEEK_API_KEY",
       "balanceUrl": "https://api.deepseek.com/user/balance",
-      "notes": "DeepSeek Harness 无头引擎，长期 API Key 鉴权不掉线、支持并发，并自动查询官方赠送/充值余额。"
-    },
-    {
-      "id": "deepseek-api",
-      "name": "DeepSeek 官方 API",
-      "adapter": "openai-api",
-      "enabled": true,
-      "costTier": "paid",
-      "priority": 60,
-      "maxConcurrency": 4,
-      "capabilities": ["text", "doc", "translate", "analyze", "code-snippet"],
-      "model": "deepseek-chat",
-      "models": ["deepseek-chat", "deepseek-reasoner"],
-      "baseUrl": "https://api.deepseek.com/v1",
-      "apiKeyEnv": "DEEPSEEK_API_KEY",
-      "balanceUrl": "https://api.deepseek.com/user/balance",
-      "notes": "直连 DeepSeek 官方 API，适合高速文档/分析/翻译/轻量代码任务；支持精确识别赠送额度(granted)与充值余额(topped_up)。"
+      "notes": "DeepSeek Harness 无头引擎（唯一 DeepSeek 工位），长期 API Key 鉴权不掉线、支持并发并精确查官方赠送/充值余额。"
     },
     {
       "id": "codex-cli",
@@ -58,7 +58,7 @@
       "maxConcurrency": 1,
       "capabilities": ["code", "agent", "text"],
       "model": "default",
-      "notes": "可选扩展：把本机 Codex CLI 也作为干活 Worker 接入（默认关闭，可在界面一键启用）。"
+      "notes": "可选扩展：把本机 Codex CLI 作为干活 Worker 接入（默认关闭，可在面板一键启用）。"
     }
   ]
 }
