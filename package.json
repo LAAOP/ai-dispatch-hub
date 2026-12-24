@@ -1,0 +1,33 @@
+{
+  "name": "ai-dispatch-hub",
+  "version": "1.0.0",
+  "description": "Decoupled multi-AI task dispatcher, quota & status monitor with Web Dashboard, CLI and MCP Server (WorkBuddy ACP, DSH, DeepSeek API & extensible adapters).",
+  "type": "module",
+  "main": "src/index.js",
+  "bin": {
+    "dispatch-hub": "./src/index.js",
+    "dispatch-cli": "./src/cli/cli.js",
+    "dispatch-mcp": "./src/mcp/mcp-server.js"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "cli": "node src/cli/cli.js",
+    "mcp": "node src/mcp/mcp-server.js",
+    "check": "node src/cli/cli.js probe",
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "keywords": [
+    "ai-agent",
+    "mcp",
+    "dispatcher",
+    "workbuddy",
+    "dsh",
+    "deepseek",
+    "codex",
+    "antigravity"
+  ],
+  "license": "MIT"
+}

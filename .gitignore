@@ -1,0 +1,22 @@
+# Runtime state, logs & local credentials (NEVER commit)
+data/
+logs/
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+config/workers.local.json
+config/secrets.json
+
+# Dependencies & caches
+node_modules/
+.cache/
+tmp/
+*.log
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,64 @@
+{
+  "port": 47890,
+  "host": "127.0.0.1",
+  "defaultMode": "free_first",
+  "dailyPaidBudgetCny": 20,
+  "probeIntervalSec": 90,
+  "workers": [
+    {
+      "id": "workbuddy-acp",
+      "name": "WorkBuddy (常驻 ACP)",
+      "adapter": "workbuddy-acp",
+      "enabled": true,
+      "costTier": "granted",
+      "priority": 100,
+      "maxConcurrency": 1,
+      "capabilities": ["code", "agent", "text", "doc"],
+      "model": "deepseek-v4.1-flash",
+      "freeModel": "hy4.1-flash",
+      "notes": "单进程常驻 ACP 长连接，支持官方免费积分与零积分模型；请勿与 WorkBuddy 桌面端同账号并发互踢。"
+    },
+    {
+      "id": "dsh-headless",
+      "name": "DSH (DeepSeek Harness)",
+      "adapter": "dsh-headless",
+      "enabled": true,
+      "costTier": "paid",
+      "priority": 75,
+      "maxConcurrency": 2,
+      "capabilities": ["code", "agent", "text", "doc"],
+      "model": "deepseek-chat",
+      "apiKeyEnv": "DEEPSEEK_API_KEY",
+      "balanceUrl": "https://api.deepseek.com/user/balance",
+      "notes": "DeepSeek Harness 无头引擎，长期 API Key 鉴权不掉线、支持并发，并自动查询官方赠送/充值余额。"
+    },
+    {
+      "id": "deepseek-api",
+      "name": "DeepSeek 官方 API",
+      "adapter": "openai-api",
+      "enabled": true,
+      "costTier": "paid",
+      "priority": 60,
+      "maxConcurrency": 4,
+      "capabilities": ["text", "doc", "translate", "analyze", "code-snippet"],
+      "model": "deepseek-chat",
+      "models": ["deepseek-chat", "deepseek-reasoner"],
+      "baseUrl": "https://api.deepseek.com/v1",
+      "apiKeyEnv": "DEEPSEEK_API_KEY",
+      "balanceUrl": "https://api.deepseek.com/user/balance",
+      "notes": "直连 DeepSeek 官方 API，适合高速文档/分析/翻译/轻量代码任务；支持精确识别赠送额度(granted)与充值余额(topped_up)。"
+    },
+    {
+      "id": "codex-cli",
+      "name": "Codex CLI (扩展槽)",
+      "adapter": "codex-cli",
+      "enabled": false,
+      "costTier": "paid",
+      "priority": 50,
+      "maxConcurrency": 1,
+      "capabilities": ["code", "agent", "text"],
+      "model": "default",
+      "notes": "可选扩展：把本机 Codex CLI 也作为干活 Worker 接入（默认关闭，可在界面一键启用）。"
+    }
+  ]
+}

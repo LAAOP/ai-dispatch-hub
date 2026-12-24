@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AI Dispatch Hub · 全自动多 AI 派活与额度指挥台</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo">⚡</div>
+        <div>
+          <h1>AI Dispatch Hub</h1>
+          <p class="subtitle">解耦多 AI 全自动派活中枢 · Antigravity / Codex / CLI / Web 共享状态</p>
+        </div>
+        <span id="sseBadge" class="pill pill-muted">连接中...</span>
+      </div>
+
+      <div class="top-actions">
+        <div class="mode-group" id="modeGroup" role="group" aria-label="调度模式">
+          <button data-mode="free_only" class="mode-btn" title="仅使用免费模型或赠送积分/余额，严锁充值 API">
+            🆓 纯免费模式
+          </button>
+          <button data-mode="free_first" class="mode-btn" title="优先免费/赠送额度，忙碌或耗尽时自动切付费 API 兜底">
+            ⚖️ 免费优先
+          </button>
+          <button data-mode="all_available" class="mode-btn" title="免费工具 + 付费 API 全开，按能力并发派活">
+            🚀 全开并发
+          </button>
+          <button data-mode="pinned" class="mode-btn" title="仅在显式指定 Worker 时派发">
+            🎯 指定模式
+          </button>
+        </div>
+
+        <button id="btnPause" class="btn btn-outline">⏸ 暂停派活</button>
+        <button id="btnProbe" class="btn btn-outline">🔄 刷新状态</button>
+        <button id="btnDeepProbe" class="btn btn-outline" title="实际发送轻量测试消息校验登录态">🩺 深度鉴权</button>
+        <button id="btnAddWorker" class="btn btn-primary">+ 新增 AI 工具</button>
+      </div>
+    </header>
+
+    <main class="container">
+      <!-- 全局指标条 -->
+      <section class="metrics-bar">
+        <div class="metric-card">
+          <div class="metric-label">可用 / 总工具</div>
+          <div class="metric-value" id="metricWorkers">- / -</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">运行中 / 排队中</div>
+          <div class="metric-value" id="metricRunning">0 / 0</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">今日完成 / 总派活</div>
+          <div class="metric-value" id="metricJobs">0 / 0</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">今日估算付费 / 日预算上限</div>
+          <div class="metric-value-row">
+            <span class="metric-value" id="metricBudget">¥0.00 / ¥20</span>
+            <button id="btnEditBudget" class="btn-mini">调整</button>
+          </div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">工作区防覆盖写锁</div>
+          <div class="metric-value" id="metricLocks">0 个目录锁定</div>
+        </div>
+      </section>
+
+      <!-- AI 工具状态卡片网格 -->
+      <section class="section">
+        <div class="section-head">
+          <h2>AI 工具池与实时额度</h2>
+          <span class="hint" id="modeHint">当前策略说明加载中...</span>
+        </div>
+        <div id="workersGrid" class="workers-grid"></div>
+      </section>
+
+      <!-- 下半区：实时派活台 + 任务流与日志 -->
+      <section class="workspace-split">
+        <!-- 实时派活表单 -->
+        <div class="panel">
+          <div class="panel-head">
+            <h2>实时派活</h2>
+            <span class="hint">可手动派发，或由 Antigravity / Codex 通过 MCP 自动派发</span>
+          </div>
+          <form id="dispatchForm" class="dispatch-form">
+            <div class="form-row">
+              <label>任务指令 (Prompt) *</label>
+              <textarea
+                id="inputPrompt"
+                rows="4"
+                placeholder="例如：在当前目录写一个单元测试脚本，或：把这份文档翻译为简体中文并提炼 5 条要点..."
+                required
+              ></textarea>
+            </div>
+
+            <div class="form-grid-2">
+              <div class="form-row">
+                <label>工作目录 (cwd)</label>
+                <input id="inputCwd" type="text" placeholder="留空默认中枢目录，写代码建议填目标仓库路径" />
+              </div>
+              <div class="form-row">
+                <label>任务类型</label>
+                <select id="inputTaskType">
+                  <option value="auto">自动识别 (auto)</option>
+                  <option value="code">写代码 / 改项目 (code)</option>
+                  <option value="text">纯文本分析 (text)</option>
+                  <option value="doc">写文档 / 整理资料 (doc)</option>
+                  <option value="translate">翻译润色 (translate)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-grid-2">
+              <div class="form-row">
+                <label>派发目标</label>
+                <select id="inputTargetWorker">
+                  <option value="">自动按当前模式路由</option>
+                </select>
+              </div>
+              <div class="form-row">
+                <label>本次模式覆盖</label>
+                <select id="inputModeOverride">
+                  <option value="">跟随全局模式</option>
+                  <option value="free_only">仅本次：纯免费模式</option>
+                  <option value="free_first">仅本次：免费优先</option>
+                  <option value="all_available">仅本次：全开并发</option>
+                </select>
+              </div>
+            </div>
+
+            <details class="advanced-box">
+              <summary>高级选项（自动验收命令 / 返修轮数 / 纯文本输出落盘）</summary>
+              <div class="form-grid-2" style="margin-top: 10px">
+                <div class="form-row">
+                  <label>自动验收命令 (verifyCmd)</label>
+                  <input id="inputVerifyCmd" type="text" placeholder="例如：npm test（失败将同会话自动返修）" />
+                </div>
+                <div class="form-row">
+                  <label>最大自动返修次数</label>
+                  <input id="inputMaxRepairs" type="number" min="0" max="5" value="2" />
+                </div>
+              </div>
+              <div class="form-row" style="margin-top: 8px">
+                <label>纯文本输出落盘文件 (outputFile，仅 API 模式有效)</label>
+                <input id="inputOutputFile" type="text" placeholder="例如：docs/summary.md" />
+              </div>
+            </details>
+
+            <div class="form-actions">
+              <button type="submit" class="btn btn-primary btn-lg">⚡ 立即派活</button>
+              <span id="dispatchMsg" class="form-msg"></span>
+            </div>
+          </form>
+        </div>
+
+        <!-- 任务队列与实时日志 -->
+        <div class="panel">
+          <div class="panel-head">
+            <h2>任务队列与实时日志</h2>
+            <span class="hint" id="jobCountHint">共 0 条记录</span>
+          </div>
+          <div class="jobs-layout">
+            <div id="jobsList" class="jobs-list"></div>
+            <div class="job-detail" id="jobDetail">
+              <div class="empty-state">点击左侧任意任务查看实时流式日志与交付结果</div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- 新增自定义 AI 工具弹窗 -->
+    <div id="addWorkerModal" class="modal hidden" role="dialog" aria-modal="true">
+      <div class="modal-content">
+        <div class="modal-head">
+          <h3>新增自定义 AI 工具（OpenAI 兼容 API）</h3>
+          <button id="btnCloseModal" class="btn-mini">✕</button>
+        </div>
+        <form id="addWorkerForm" class="dispatch-form">
+          <div class="form-grid-2">
+            <div class="form-row">
+              <label>工具唯一 ID *</label>
+              <input id="nwId" required placeholder="例如：siliconflow-free 或 ollama-local" />
+            </div>
+            <div class="form-row">
+              <label>显示名称 *</label>
+              <input id="nwName" required placeholder="例如：硅基流动免费模型" />
+            </div>
+          </div>
+          <div class="form-grid-2">
+            <div class="form-row">
+              <label>费用层级 *</label>
+              <select id="nwCostTier">
+                <option value="free">永久免费 (free)</option>
+                <option value="granted">官方赠送额度 (granted)</option>
+                <option value="paid">付费按量 (paid)</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label>默认模型 ID *</label>
+              <input id="nwModel" required placeholder="例如：Qwen/Qwen2.5-7B-Instruct" />
+            </div>
+          </div>
+          <div class="form-row">
+            <label>Base URL *</label>
+            <input id="nwBaseUrl" required placeholder="例如：https://api.siliconflow.cn/v1" />
+          </div>
+          <div class="form-grid-2">
+            <div class="form-row">
+              <label>API Key 环境变量名（推荐）</label>
+              <input id="nwApiKeyEnv" placeholder="例如：SILICONFLOW_API_KEY" />
+            </div>
+            <div class="form-row">
+              <label>或直接填写 API Key（仅存本地 data/）</label>
+              <input id="nwApiKey" type="password" placeholder="可选，本地不入 Git" />
+            </div>
+          </div>
+          <div class="form-grid-2">
+            <div class="form-row">
+              <label>最大并发数</label>
+              <input id="nwConc" type="number" min="1" max="10" value="3" />
+            </div>
+            <div class="form-row">
+              <label>优先级权重 (1-100)</label>
+              <input id="nwPriority" type="number" min="1" max="100" value="65" />
+            </div>
+          </div>
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary">确认接入</button>
+            <span id="nwMsg" class="form-msg"></span>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

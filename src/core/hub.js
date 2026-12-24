@@ -1,0 +1,675 @@
+import crypto from 'node:crypto';
+import EventEmitter from 'node:events';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  WorkerAuthError,
+  WorkerQuotaError,
+  WorkerRateLimitError,
+} from '../adapters/base.js';
+import { createWorkerAdapter } from '../adapters/registry.js';
+import { DispatchStore } from '../storage/store.js';
+import { redactSecrets } from '../utils/runtime.js';
+import { detectOutOfScopeFiles, getGitDirtyFiles, runVerifyCommand } from '../utils/verify.js';
+import { WorkspaceLockManager } from '../utils/workspace-lock.js';
+import {
+  getEffectiveCostTier,
+  inferTaskType,
+  ROUTING_MODES,
+  selectWorker,
+  VALID_MODES,
+} from './policy.js';
+
+export class DispatchHub extends EventEmitter {
+  /**
+   * @param {{ rootDir: string, dataDir?: string, config?: object, workers?: any[], autoProbe?: boolean }} opts
+   */
+  constructor(opts = {}) {
+    super();
+    this.rootDir = opts.rootDir || process.cwd();
+    this.dataDir = opts.dataDir || path.join(this.rootDir, 'data');
+    this.store = new DispatchStore(this.dataDir);
+    this.lockManager = new WorkspaceLockManager();
+    this.workers = new Map();
+    this.queue = []; // 排队等待调度的 jobId
+    this.jobWaiters = new Map(); // jobId -> Set<{ resolve }>
+    this.probeTimer = null;
+    this.startedAt = new Date().toISOString();
+
+    const baseConfig = opts.config || this.#loadBaseConfig();
+    this.host = process.env.DISPATCH_HUB_HOST || baseConfig.host || '127.0.0.1';
+    this.port = Number.parseInt(process.env.DISPATCH_HUB_PORT || String(baseConfig.port || 47890), 10);
+    this.probeIntervalSec = Number.parseInt(String(baseConfig.probeIntervalSec || 90), 10);
+
+    // 初始化持久化模式与预算
+    if (!VALID_MODES.has(this.store.state.mode)) {
+      this.store.state.mode = VALID_MODES.has(baseConfig.defaultMode)
+        ? baseConfig.defaultMode
+        : ROUTING_MODES.FREE_FIRST;
+    }
+    if (!Number.isFinite(this.store.state.dailyPaidBudgetCny)) {
+      this.store.state.dailyPaidBudgetCny = Number.isFinite(baseConfig.dailyPaidBudgetCny)
+        ? baseConfig.dailyPaidBudgetCny
+        : 20;
+    }
+    this.store.saveState();
+
+    // 恢复中断遗留的 running/queued 任务状态（上次进程退出时未跑完的标记为 cancelled）
+    let repaired = false;
+    for (const j of this.store.jobs) {
+      if (j.status === 'running' || j.status === 'queued') {
+        j.status = 'failed';
+        j.error = '调度中枢上次重启导致任务中断';
+        j.finishedAt = new Date().toISOString();
+        repaired = true;
+      }
+    }
+    if (repaired) this.store.saveJobs();
+
+    // 加载 Worker 实例（允许单测注入 Mock Worker）
+    if (Array.isArray(opts.workers)) {
+      for (const w of opts.workers) {
+        this.workers.set(w.id, w);
+      }
+    } else {
+      const mergedConfigs = [
+        ...(Array.isArray(baseConfig.workers) ? baseConfig.workers : []),
+        ...(Array.isArray(this.store.state.customWorkers)
+          ? this.store.state.customWorkers.map((w) => ({ ...w, isCustom: true }))
+          : []),
+      ];
+      for (const rawCfg of mergedConfigs) {
+        const override = this.store.state.workerOverrides[rawCfg.id] || {};
+        const finalCfg = { ...rawCfg, ...override };
+        try {
+          const adapter = createWorkerAdapter(finalCfg);
+          this.workers.set(adapter.id, adapter);
+        } catch (err) {
+          console.error(`[DispatchHub] 加载 Worker ${rawCfg.id} 失败: ${err.message}`);
+        }
+      }
+    }
+
+    if (opts.autoProbe !== false) {
+      this.startBackgroundProbe();
+    }
+  }
+
+  #loadBaseConfig() {
+    const defaultPath = path.join(this.rootDir, 'config', 'workers.default.json');
+    const localPath = path.join(this.rootDir, 'config', 'workers.local.json');
+    let cfg = { port: 47890, host: '127.0.0.1', defaultMode: 'free_first', dailyPaidBudgetCny: 20, workers: [] };
+    if (fs.existsSync(defaultPath)) {
+      cfg = { ...cfg, ...JSON.parse(fs.readFileSync(defaultPath, 'utf8')) };
+    }
+    if (fs.existsSync(localPath)) {
+      const local = JSON.parse(fs.readFileSync(localPath, 'utf8'));
+      cfg = { ...cfg, ...local };
+    }
+    return cfg;
+  }
+
+  startBackgroundProbe() {
+    if (this.probeTimer) return;
+    // 启动后延迟 500ms 跑首轮探活，之后按固定间隔静默刷新余额与登录态
+    setTimeout(() => {
+      this.probeAll({ verifyAuth: false }).catch(() => {});
+    }, 500);
+    const intervalMs = Math.max(20, this.probeIntervalSec) * 1000;
+    this.probeTimer = setInterval(() => {
+      this.probeAll({ verifyAuth: false }).catch(() => {});
+    }, intervalMs);
+    this.probeTimer.unref?.();
+  }
+
+  emitSnapshot(reason = 'state_update') {
+    this.emit('event', {
+      type: reason,
+      timestamp: new Date().toISOString(),
+      state: this.getOverview(),
+    });
+  }
+
+  emitJobLog(jobId, line) {
+    this.emit('event', {
+      type: 'job_log',
+      timestamp: new Date().toISOString(),
+      jobId,
+      line,
+    });
+  }
+
+  get mode() {
+    return this.store.state.mode;
+  }
+
+  get paused() {
+    return Boolean(this.store.state.paused);
+  }
+
+  get dailyPaidBudgetCny() {
+    return Number(this.store.state.dailyPaidBudgetCny ?? 20);
+  }
+
+  isBudgetExceeded() {
+    const budget = this.dailyPaidBudgetCny;
+    if (budget <= 0) return false;
+    const today = this.store.getTodayStats();
+    return (today.estimatedPaidCny || 0) >= budget;
+  }
+
+  setMode(newMode) {
+    if (!VALID_MODES.has(newMode)) {
+      throw new Error(`无效模式: ${newMode}（支持: ${[...VALID_MODES].join(', ')}）`);
+    }
+    this.store.state.mode = newMode;
+    this.store.saveState();
+    this.emitSnapshot('mode_changed');
+    this.#tickQueue();
+    return this.getOverview();
+  }
+
+  setPaused(paused) {
+    this.store.state.paused = Boolean(paused);
+    this.store.saveState();
+    this.emitSnapshot('pause_changed');
+    if (!this.paused) this.#tickQueue();
+    return this.getOverview();
+  }
+
+  setDailyPaidBudget(budgetCny) {
+    const val = Number(budgetCny);
+    if (!Number.isFinite(val) || val < 0) throw new Error('每日预算必须为非负数字');
+    this.store.state.dailyPaidBudgetCny = val;
+    this.store.saveState();
+    this.emitSnapshot('budget_changed');
+    return this.getOverview();
+  }
+
+  getWorkerSnapshots() {
+    const today = this.store.getTodayStats();
+    const out = [];
+    for (const worker of this.workers.values()) {
+      const snap = worker.getSnapshot(today.byWorker[worker.id] || null);
+      snap.effectiveCostTier = getEffectiveCostTier(snap);
+      // 标注在当前全局模式下是否允许派活
+      const lockedByFreeMode =
+        this.mode === ROUTING_MODES.FREE_ONLY && snap.effectiveCostTier === 'paid';
+      snap.lockedByMode = lockedByFreeMode;
+      out.push(snap);
+    }
+    return out;
+  }
+
+  getOverview() {
+    const today = this.store.getTodayStats();
+    return {
+      hub: {
+        startedAt: this.startedAt,
+        host: this.host,
+        port: this.port,
+        mode: this.mode,
+        paused: this.paused,
+        dailyPaidBudgetCny: this.dailyPaidBudgetCny,
+        budgetExceeded: this.isBudgetExceeded(),
+        queueLength: this.queue.length,
+        activeLocks: this.lockManager.snapshot(),
+      },
+      todayStats: today,
+      workers: this.getWorkerSnapshots(),
+      jobs: this.store.listJobs(50),
+    };
+  }
+
+  async probeWorker(workerId, { verifyAuth = false } = {}) {
+    const w = this.workers.get(workerId);
+    if (!w) throw new Error(`未找到 Worker: ${workerId}`);
+    await w.probe({ verifyAuth });
+    this.emitSnapshot('worker_probed');
+    this.#tickQueue();
+    return w.getSnapshot(this.store.getTodayStats().byWorker[w.id] || null);
+  }
+
+  async probeAll({ verifyAuth = false } = {}) {
+    const tasks = [...this.workers.values()]
+      .filter((w) => w.enabled)
+      .map((w) => w.probe({ verifyAuth }).catch(() => {}));
+    await Promise.allSettled(tasks);
+    this.emitSnapshot('workers_probed');
+    this.#tickQueue();
+    return this.getWorkerSnapshots();
+  }
+
+  updateWorkerConfig(workerId, patch = {}) {
+    const w = this.workers.get(workerId);
+    if (!w) throw new Error(`未找到 Worker: ${workerId}`);
+
+    const persistPatch = {};
+    if (typeof patch.enabled === 'boolean') {
+      w.setEnabled(patch.enabled);
+      persistPatch.enabled = patch.enabled;
+    }
+    if (typeof patch.model === 'string' && patch.model.trim()) {
+      w.setModel(patch.model.trim());
+      persistPatch.model = patch.model.trim();
+    }
+    if (typeof patch.costTier === 'string' && ['free', 'granted', 'paid'].includes(patch.costTier)) {
+      w.costTier = patch.costTier;
+      w.config.costTier = patch.costTier;
+      persistPatch.costTier = patch.costTier;
+    }
+    if (Number.isFinite(Number(patch.priority))) {
+      w.priority = Number(patch.priority);
+      persistPatch.priority = w.priority;
+    }
+    if (patch.clearCooldown) {
+      w.cooldownUntil = null;
+      if (w.status === 'cooldown' || w.status === 'quota_exhausted' || w.status === 'error') {
+        w.status = 'idle';
+        w.lastError = '';
+      }
+    }
+
+    if (Object.keys(persistPatch).length > 0) {
+      this.store.setWorkerOverride(workerId, persistPatch);
+    }
+    this.emitSnapshot('worker_updated');
+    this.#tickQueue();
+    return w.getSnapshot(this.store.getTodayStats().byWorker[w.id] || null);
+  }
+
+  async addCustomWorker(workerConfig) {
+    const id = String(workerConfig.id || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]/g, '-');
+    if (!id) throw new Error('Worker ID 不能为空');
+    if (this.workers.has(id)) throw new Error(`Worker ID 已存在: ${id}`);
+
+    const fullConfig = {
+      id,
+      name: workerConfig.name || id,
+      adapter: workerConfig.adapter || 'openai-api',
+      enabled: workerConfig.enabled !== false,
+      costTier: ['free', 'granted', 'paid'].includes(workerConfig.costTier) ? workerConfig.costTier : 'paid',
+      priority: Number.isFinite(Number(workerConfig.priority)) ? Number(workerConfig.priority) : 55,
+      maxConcurrency: Math.max(1, Number.parseInt(workerConfig.maxConcurrency, 10) || 2),
+      capabilities:
+        Array.isArray(workerConfig.capabilities) && workerConfig.capabilities.length
+          ? workerConfig.capabilities
+          : ['text', 'doc', 'translate', 'analyze'],
+      model: workerConfig.model || '',
+      models: Array.isArray(workerConfig.models) ? workerConfig.models : workerConfig.model ? [workerConfig.model] : [],
+      baseUrl: workerConfig.baseUrl || '',
+      apiKeyEnv: workerConfig.apiKeyEnv || '',
+      apiKey: workerConfig.apiKey || '',
+      balanceUrl: workerConfig.balanceUrl || '',
+      notes: workerConfig.notes || '自定义扩展 AI 工具',
+      isCustom: true,
+    };
+
+    const adapter = createWorkerAdapter(fullConfig);
+    this.workers.set(id, adapter);
+    this.store.addCustomWorker(fullConfig);
+    await adapter.probe({ verifyAuth: false }).catch(() => {});
+    this.emitSnapshot('worker_added');
+    this.#tickQueue();
+    return adapter.getSnapshot();
+  }
+
+  async removeCustomWorker(workerId) {
+    const w = this.workers.get(workerId);
+    if (!w) throw new Error(`未找到 Worker: ${workerId}`);
+    if (!w.isCustom) throw new Error('内置 Worker 不允许删除，可改为禁用');
+    await w.shutdown();
+    this.workers.delete(workerId);
+    this.store.removeCustomWorker(workerId);
+    this.emitSnapshot('worker_removed');
+    return { removed: workerId };
+  }
+
+  /**
+   * 提交派活任务（可来自 Antigravity MCP / Codex MCP / CLI / Web UI）
+   */
+  submitTask(input = {}) {
+    const prompt = String(input.prompt || '').trim();
+    if (!prompt) throw new Error('任务描述 prompt 不能为空');
+
+    const requestedMode = VALID_MODES.has(input.mode) ? input.mode : this.mode;
+    const taskType = inferTaskType(prompt, input.taskType || 'auto');
+    const cwd = input.cwd ? path.resolve(input.cwd) : this.rootDir;
+    const jobId = `job-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
+
+    const job = {
+      id: jobId,
+      title: String(input.title || prompt.replace(/\s+/g, ' ').slice(0, 60)),
+      prompt,
+      systemPrompt: input.systemPrompt ? String(input.systemPrompt) : '',
+      cwd,
+      taskType,
+      mode: requestedMode,
+      targetWorker: input.targetWorker ? String(input.targetWorker) : '',
+      model: input.model ? String(input.model) : '',
+      verifyCmd: input.verifyCmd ? String(input.verifyCmd) : '',
+      maxRepairs: Math.max(0, Math.min(5, Number.parseInt(String(input.maxRepairs ?? 2), 10) || 0)),
+      allowedPrefixes: Array.isArray(input.allowedPrefixes) ? input.allowedPrefixes : [],
+      timeoutSec: Math.max(15, Number.parseInt(String(input.timeoutSec ?? 600), 10) || 600),
+      outputFile: input.outputFile ? String(input.outputFile) : '',
+      caller: String(input.caller || 'unknown'),
+      allowPaidOverride: Boolean(input.allowPaidOverride),
+      requiresWriteLock: input.requiresWriteLock ?? taskType === 'code',
+      status: 'queued',
+      assignedWorker: '',
+      assignedWorkerName: '',
+      modelUsed: '',
+      attempts: [],
+      repairs: 0,
+      verifyResult: null,
+      outOfScopeFiles: [],
+      resultText: '',
+      error: '',
+      logs: [],
+      tokensIn: 0,
+      tokensOut: 0,
+      estimatedCostCny: 0,
+      createdAt: new Date().toISOString(),
+      startedAt: null,
+      finishedAt: null,
+    };
+
+    // 预检：如果完全没有合规且未繁忙的 Worker（例如纯免费模式下免费池全未登录/不可用），仍给出即时提示或直接失败
+    const check = selectWorker(this.getWorkerSnapshots(), {
+      mode: job.mode,
+      taskType: job.taskType,
+      targetWorker: job.targetWorker,
+      allowPaidOverride: job.allowPaidOverride,
+      budgetExceeded: this.isBudgetExceeded(),
+    });
+
+    if (!check.selected && !check.hasBusyCandidate) {
+      const reasonSummary = check.reasons
+        .map((r) => `${r.name}: ${r.reason}`)
+        .join('；');
+      job.status = 'failed';
+      job.error = `当前模式下无可用 Worker (${job.mode}) — ${reasonSummary}`;
+      job.finishedAt = new Date().toISOString();
+      this.store.upsertJob(job);
+      this.emitSnapshot('job_updated');
+      return job;
+    }
+
+    this.store.upsertJob(job);
+    this.queue.push(job.id);
+    this.emitSnapshot('job_queued');
+    this.#tickQueue();
+    return this.store.getJob(job.id);
+  }
+
+  getJob(jobId) {
+    return this.store.getJob(jobId);
+  }
+
+  waitForJob(jobId, timeoutMs = 600_000) {
+    const existing = this.store.getJob(jobId);
+    if (!existing) return Promise.reject(new Error(`未找到任务: ${jobId}`));
+    if (['succeeded', 'failed', 'cancelled'].includes(existing.status)) {
+      return Promise.resolve(existing);
+    }
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.jobWaiters.get(jobId)?.delete(entry);
+        reject(new Error(`等待任务 ${jobId} 结果超时`));
+      }, timeoutMs);
+      const entry = {
+        resolve: (job) => {
+          clearTimeout(timer);
+          resolve(job);
+        },
+      };
+      if (!this.jobWaiters.has(jobId)) this.jobWaiters.set(jobId, new Set());
+      this.jobWaiters.get(jobId).add(entry);
+    });
+  }
+
+  #notifyWaiters(job) {
+    const set = this.jobWaiters.get(job.id);
+    if (!set) return;
+    for (const entry of set) {
+      entry.resolve(job);
+    }
+    this.jobWaiters.delete(job.id);
+  }
+
+  async cancelJob(jobId) {
+    const job = this.store.getJob(jobId);
+    if (!job) throw new Error(`未找到任务: ${jobId}`);
+
+    if (job.status === 'queued') {
+      this.queue = this.queue.filter((id) => id !== jobId);
+      job.status = 'cancelled';
+      job.error = '任务在排队阶段被用户取消';
+      job.finishedAt = new Date().toISOString();
+      this.store.upsertJob(job);
+      this.#notifyWaiters(job);
+      this.emitSnapshot('job_cancelled');
+      return job;
+    }
+
+    if (job.status === 'running' && job.assignedWorker) {
+      const worker = this.workers.get(job.assignedWorker);
+      await worker?.cancel(jobId);
+      this.lockManager.release(job.cwd, jobId);
+      job.status = 'cancelled';
+      job.error = '任务在执行中被手动中止';
+      job.finishedAt = new Date().toISOString();
+      this.#appendJobLog(job, '[HUB] 任务已收到取消指令并终止');
+      this.store.upsertJob(job);
+      this.#notifyWaiters(job);
+      this.emitSnapshot('job_cancelled');
+      this.#tickQueue();
+      return job;
+    }
+
+    return job;
+  }
+
+  #appendJobLog(job, rawLine) {
+    const clean = redactSecrets(String(rawLine || '')).slice(0, 1200);
+    if (!clean) return;
+    const entry = `[${new Date().toLocaleTimeString('zh-CN', { hour12: false })}] ${clean}`;
+    job.logs.push(entry);
+    if (job.logs.length > 200) job.logs = job.logs.slice(-200);
+    this.emitJobLog(job.id, entry);
+  }
+
+  #tickQueue() {
+    if (this.paused || this.queue.length === 0) return;
+
+    const remaining = [];
+    for (const jobId of this.queue) {
+      const job = this.store.getJob(jobId);
+      if (!job || job.status !== 'queued') continue;
+
+      const excluded = job.attempts.map((a) => a.workerId);
+      const decision = selectWorker(this.getWorkerSnapshots(), {
+        mode: job.mode,
+        taskType: job.taskType,
+        targetWorker: job.targetWorker,
+        allowPaidOverride: job.allowPaidOverride,
+        budgetExceeded: this.isBudgetExceeded(),
+        excludeWorkerIds: excluded,
+      });
+
+      if (!decision.selected) {
+        if (decision.hasBusyCandidate) {
+          remaining.push(jobId);
+        } else {
+          const reasonSummary = decision.reasons.map((r) => `${r.name}: ${r.reason}`).join('；');
+          job.status = 'failed';
+          job.error = `无可用 Worker 接管此任务 (${job.mode}) — ${reasonSummary}`;
+          job.finishedAt = new Date().toISOString();
+          this.store.upsertJob(job);
+          this.#notifyWaiters(job);
+          this.emitSnapshot('job_failed');
+        }
+        continue;
+      }
+
+      const worker = this.workers.get(decision.selected.id);
+      const needsLock = Boolean(job.requiresWriteLock && worker.adapter !== 'openai-api');
+      if (needsLock && !this.lockManager.acquire(job.cwd, { jobId: job.id, workerId: worker.id })) {
+        // 同目录已有另一个写代码 AI 在干活，继续排队等待释放锁
+        remaining.push(jobId);
+        continue;
+      }
+
+      // 立刻异步启动执行
+      this.#runJobOnWorker(job, worker, needsLock).catch(() => {});
+    }
+
+    this.queue = remaining;
+  }
+
+  async #runJobOnWorker(job, worker, holdsLock) {
+    job.status = 'running';
+    job.assignedWorker = worker.id;
+    job.assignedWorkerName = worker.name;
+    if (!job.startedAt) job.startedAt = new Date().toISOString();
+    this.#appendJobLog(
+      job,
+      `[HUB] 已派发给 ${worker.name} (mode=${job.mode}, tier=${getEffectiveCostTier(worker.getSnapshot())}, model=${job.model || worker.model || 'default'})`
+    );
+    this.store.upsertJob(job);
+    this.emitSnapshot('job_started');
+
+    const dirtyBefore = job.allowedPrefixes.length > 0 ? getGitDirtyFiles(job.cwd) : new Set();
+
+    try {
+      const execResult = await worker.execute(job, {
+        onLog: (line) => this.#appendJobLog(job, line),
+        onStatus: () => this.emitSnapshot('worker_status'),
+      });
+
+      if (job.status === 'cancelled') return;
+
+      job.resultText = execResult.text || '';
+      job.modelUsed = execResult.modelUsed || job.model || worker.model || '';
+      job.tokensIn += execResult.tokensIn || 0;
+      job.tokensOut += execResult.tokensOut || 0;
+      job.estimatedCostCny = Number((job.estimatedCostCny + (execResult.estimatedCostCny || 0)).toFixed(6));
+
+      // 自动验收 + 同会话返修闭环
+      let sessionId = execResult.sessionId || '';
+      let verify = runVerifyCommand(job.verifyCmd, job.cwd);
+      job.verifyResult = verify;
+
+      while (!verify.ok && job.repairs < job.maxRepairs && job.status === 'running') {
+        job.repairs += 1;
+        this.#appendJobLog(job, `[VERIFY] 验收未通过 (exit=${verify.exitCode})，发起第 ${job.repairs}/${job.maxRepairs} 轮自动返修...`);
+        const repairPrompt = `刚才的任务未通过自动验收命令（${job.verifyCmd}），请根据以下报错精确修复，不要改动无关文件：\n\n${verify.output.slice(0, 4000)}`;
+        const repairRes = await worker.execute(
+          { ...job, prompt: repairPrompt, sessionId },
+          {
+            onLog: (line) => this.#appendJobLog(job, line),
+            onStatus: () => this.emitSnapshot('worker_status'),
+          }
+        );
+        if (repairRes.sessionId) sessionId = repairRes.sessionId;
+        if (repairRes.text) job.resultText = repairRes.text;
+        job.tokensIn += repairRes.tokensIn || 0;
+        job.tokensOut += repairRes.tokensOut || 0;
+        job.estimatedCostCny = Number((job.estimatedCostCny + (repairRes.estimatedCostCny || 0)).toFixed(6));
+        verify = runVerifyCommand(job.verifyCmd, job.cwd);
+        job.verifyResult = verify;
+      }
+
+      if (job.allowedPrefixes.length > 0) {
+        const dirtyAfter = getGitDirtyFiles(job.cwd);
+        job.outOfScopeFiles = detectOutOfScopeFiles(dirtyBefore, dirtyAfter, job.allowedPrefixes);
+        if (job.outOfScopeFiles.length > 0) {
+          this.#appendJobLog(job, `[SCOPE WARN] 检测到白名单外改动: ${job.outOfScopeFiles.join(', ')}`);
+        }
+      }
+
+      if (!verify.ok) {
+        job.status = 'failed';
+        job.error = `自动验收失败 (已返修 ${job.repairs} 轮): ${verify.output.slice(0, 500)}`;
+        this.#appendJobLog(job, `[VERIFY FAIL] ${job.error}`);
+      } else {
+        job.status = 'succeeded';
+        job.error = '';
+        this.#appendJobLog(job, `[HUB] 任务完成 (repairs=${job.repairs})`);
+      }
+
+      job.attempts.push({ workerId: worker.id, ok: job.status === 'succeeded', at: new Date().toISOString() });
+      job.finishedAt = new Date().toISOString();
+      this.store.upsertJob(job);
+      this.store.recordJobCompletion({
+        workerId: worker.id,
+        ok: job.status === 'succeeded',
+        tokensIn: job.tokensIn,
+        tokensOut: job.tokensOut,
+        estimatedCostCny: job.estimatedCostCny,
+      });
+      this.#notifyWaiters(job);
+      this.emitSnapshot('job_finished');
+    } catch (err) {
+      if (job.status === 'cancelled') return;
+
+      const msg = redactSecrets(err?.message || String(err));
+      job.attempts.push({ workerId: worker.id, ok: false, error: msg, at: new Date().toISOString() });
+      this.#appendJobLog(job, `[ERROR/${worker.id}] ${msg}`);
+
+      // 若是 401 / 额度耗尽 / 429 限流，尝试按模式策略自动故障转移给下一个可用 Worker
+      const isFailoverable =
+        err instanceof WorkerAuthError ||
+        err instanceof WorkerQuotaError ||
+        err instanceof WorkerRateLimitError;
+
+      if (isFailoverable && !job.targetWorker) {
+        const excluded = job.attempts.map((a) => a.workerId);
+        const nextDecision = selectWorker(this.getWorkerSnapshots(), {
+          mode: job.mode,
+          taskType: job.taskType,
+          allowPaidOverride: job.allowPaidOverride,
+          budgetExceeded: this.isBudgetExceeded(),
+          excludeWorkerIds: excluded,
+        });
+
+        if (nextDecision.selected || nextDecision.hasBusyCandidate) {
+          this.#appendJobLog(
+            job,
+            `[FAILOVER] ${worker.name} 不可用，重新入队自动故障转移 (mode=${job.mode})...`
+          );
+          job.status = 'queued';
+          job.assignedWorker = '';
+          job.assignedWorkerName = '';
+          this.store.upsertJob(job);
+          this.queue.unshift(job.id);
+          this.emitSnapshot('job_failover');
+          return;
+        }
+      }
+
+      job.status = 'failed';
+      job.error = msg;
+      job.finishedAt = new Date().toISOString();
+      this.store.upsertJob(job);
+      this.store.recordJobCompletion({ workerId: worker.id, ok: false });
+      this.#notifyWaiters(job);
+      this.emitSnapshot('job_failed');
+    } finally {
+      if (holdsLock) this.lockManager.release(job.cwd, job.id);
+      setImmediate(() => this.#tickQueue());
+    }
+  }
+
+  async shutdown() {
+    if (this.probeTimer) {
+      clearInterval(this.probeTimer);
+      this.probeTimer = null;
+    }
+    const tasks = [...this.workers.values()].map((w) => w.shutdown().catch(() => {}));
+    await Promise.allSettled(tasks);
+  }
+}
