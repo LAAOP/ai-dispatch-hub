@@ -108,10 +108,15 @@ export class OpenCodeCliAdapter extends BaseWorkerAdapter {
       }
     }
 
-    const accountLabel = accountLine ? accountLine.replace(/\s+/g, ' ').trim().replace(/^OpenCode\s+/i, '').replace(/\s+stored$/i, '') : '免费通道';
+    const rawAccount = accountLine
+      ? accountLine.replace(/\s+/g, ' ').trim().replace(/^OpenCode\s+/i, '').replace(/\s+stored$/i, '')
+      : '';
+    const maskedAccount = rawAccount.includes('@')
+      ? `${rawAccount.slice(0, 2)}***@${rawAccount.split('@')[1]}`
+      : rawAccount || '免费通道';
     this.quota = {
       ...this.quota,
-      label: `官方免费模型池 (${accountLabel}) · ${this.availableModels.length} 个免费模型`,
+      label: `官方免费模型池 (${maskedAccount}) · ${this.availableModels.length} 个免费模型`,
       updatedAt: new Date().toISOString(),
     };
 

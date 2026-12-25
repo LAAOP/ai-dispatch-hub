@@ -9,6 +9,9 @@ logs/
 config/workers.local.json
 config/secrets.json
 
+# Local screenshots (may contain local paths/account labels)
+docs/screenshots/
+
 # Dependencies & caches
 node_modules/
 .cache/
