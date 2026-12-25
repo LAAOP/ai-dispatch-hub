@@ -35,7 +35,7 @@ const TOOLS = [
         },
         targetWorker: {
           type: 'string',
-          description: '可选：显式指定派给某个 Worker ID（如 workbuddy-acp、dsh-headless、deepseek-api）',
+          description: '可选：显式指定派给某个 Worker ID（如 workbuddy-acp、opencode-cli、tencent-tokenhub、dsh-headless）',
         },
         model: { type: 'string', description: '可选：覆盖本次使用的模型 ID' },
         verifyCmd: { type: 'string', description: '可选：交付后自动验收命令（exit 0 通过，失败自动同会话返修）' },

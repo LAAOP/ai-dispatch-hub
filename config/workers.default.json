@@ -19,6 +19,19 @@
       "notes": "单进程常驻 ACP 长连接，负责写代码与本地工程操作；支持官方免费积分与零积分模型。"
     },
     {
+      "id": "opencode-cli",
+      "name": "OpenCode (官方免费池)",
+      "adapter": "opencode-cli",
+      "enabled": true,
+      "costTier": "free",
+      "priority": 95,
+      "maxConcurrency": 2,
+      "capabilities": ["code", "agent", "text", "doc"],
+      "model": "opencode/deepseek-v4.1-flash-free",
+      "modelPrefixFilter": "opencode/",
+      "notes": "复用本机 OpenCode 桌面端内置 CLI 与已登录账号，仅使用官方免费写代码模型池（--standalone 隔离、--archived 不污染桌面端）。"
+    },
+    {
       "id": "tencent-tokenhub",
       "name": "腾讯 TokenHub (免费赠送池)",
       "adapter": "openai-api",

@@ -2,9 +2,11 @@ import { WorkBuddyAcpAdapter } from './workbuddy-acp.js';
 import { DshHeadlessAdapter } from './dsh-headless.js';
 import { OpenAiApiAdapter } from './openai-api.js';
 import { CodexCliAdapter } from './codex-cli.js';
+import { OpenCodeCliAdapter } from './opencode-cli.js';
 
 const ADAPTER_CLASSES = new Map([
   ['workbuddy-acp', WorkBuddyAcpAdapter],
+  ['opencode-cli', OpenCodeCliAdapter],
   ['dsh-headless', DshHeadlessAdapter],
   ['openai-api', OpenAiApiAdapter],
   ['codex-cli', CodexCliAdapter],

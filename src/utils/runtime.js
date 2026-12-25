@@ -135,6 +135,22 @@ export function locateCodexCmd() {
 }
 
 /**
+ * 查找 OpenCode CLI 可执行文件（优先桌面端内置 opencode-cli.exe）
+ */
+export function locateOpenCodeBin() {
+  if (process.env.OPENCODE_BIN && fs.existsSync(process.env.OPENCODE_BIN)) return process.env.OPENCODE_BIN;
+  const localAppData = process.env.LOCALAPPDATA || '';
+  const candidates = [
+    path.join(localAppData, 'Programs', 'ai.opencode.desktop', 'opencode-cli.exe'),
+    path.join(process.env.APPDATA || '', 'npm', 'opencode.cmd'),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return null;
+}
+
+/**
  * 构造子进程安全环境变量（自动前置新版 Node PATH、规避 Git Bash 检测与代理风控）
  */
 export function buildChildEnv(extra = {}) {
