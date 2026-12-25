@@ -201,6 +201,13 @@ test('HTTP Server 核心 REST API 联调', async () => {
     assert.equal(followRes.job.status, 'succeeded');
     assert.equal(followRes.job.parentJobId, jobRes.job.id);
     assert.equal(followRes.job.resultText, 'echo:把语气改得更正式');
+
+    // 验证总成功率统计与一键重连接口
+    const overview = await fetch(`${base}/api/overview`).then((r) => r.json());
+    assert.ok(overview.totalStats.totalJobs >= 4);
+    assert.equal(overview.workers[0].totalStats.successRate, 100);
+    const reconn = await fetch(`${base}/api/workers/mock-api/reconnect`, { method: 'POST' }).then((r) => r.json());
+    assert.equal(reconn.worker.id, 'mock-api');
   } finally {
     server.close();
     await hub.shutdown();

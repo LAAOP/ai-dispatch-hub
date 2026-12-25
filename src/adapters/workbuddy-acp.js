@@ -32,6 +32,8 @@ export class WorkBuddyAcpAdapter extends BaseWorkerAdapter {
     this.rl = null;
     this.alive = false;
     this.initialized = false;
+    this.manualClosing = false;
+    this.connectionState = 'disconnected';
     this.pending = new Map();
     this.nextId = 1;
     this.startPromise = null;
@@ -82,6 +84,8 @@ export class WorkBuddyAcpAdapter extends BaseWorkerAdapter {
       if (this.model) args.push('--model', this.model);
 
       this.initialized = false;
+      this.manualClosing = false;
+      this.connectionState = 'reconnecting';
       this.child = spawn(nodeBin, args, {
         cwd: cwd || process.cwd(),
         env: buildChildEnv(),
@@ -91,11 +95,23 @@ export class WorkBuddyAcpAdapter extends BaseWorkerAdapter {
       this.alive = true;
 
       this.child.on('exit', (code, signal) => {
+        const wasManual = this.manualClosing;
         this.alive = false;
         this.initialized = false;
+        this.connectionState = 'disconnected';
         this.child = null;
+        if (!wasManual && this.activeJobs === 0) {
+          this.status = 'error';
+          this.lastError = `WorkBuddy ACP 长连接已断开 (code=${code})，可点击「一键重连」恢复`;
+        }
         for (const [, p] of this.pending) {
-          p.reject(new Error(`WorkBuddy ACP 常驻进程退出 (code=${code}, signal=${signal})`));
+          p.reject(
+            new Error(
+              wasManual
+                ? 'WorkBuddy ACP 任务已中止并重置连接'
+                : `WorkBuddy ACP 常驻进程意外退出 (code=${code}, signal=${signal})`
+            )
+          );
         }
         this.pending.clear();
       });
@@ -120,6 +136,7 @@ export class WorkBuddyAcpAdapter extends BaseWorkerAdapter {
         30000
       );
       this.initialized = true;
+      this.connectionState = 'connected';
     })();
 
     try {
@@ -427,14 +444,18 @@ export class WorkBuddyAcpAdapter extends BaseWorkerAdapter {
 
   async cancel(jobId) {
     if (this.activeJobId !== jobId) return false;
-    // ACP 协议支持取消或直接重启常驻子进程确保立刻释放
+    // 取消当前任务后安全重建常驻连接，避免残留「连接已关闭」报错
     await this.shutdown();
+    this.lastError = '';
+    this.status = 'idle';
     return true;
   }
 
   async shutdown() {
+    this.manualClosing = true;
     this.alive = false;
     this.initialized = false;
+    this.connectionState = 'disconnected';
     try {
       this.rl?.close();
     } catch {
@@ -448,7 +469,7 @@ export class WorkBuddyAcpAdapter extends BaseWorkerAdapter {
     this.child = null;
     this.rl = null;
     for (const [, p] of this.pending) {
-      p.reject(new Error('WorkBuddy ACP 连接已关闭'));
+      p.reject(new Error('WorkBuddy ACP 任务已中止'));
     }
     this.pending.clear();
   }

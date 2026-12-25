@@ -52,6 +52,7 @@ export class BaseWorkerAdapter {
     this.currentJobIds = new Set();
     this.activeTaskInfo = null; // { jobId, title, caller, startedAt, lastAction }
     this.loginHint = null; // { command, instructions }
+    this.connectionState = 'idle'; // connected | disconnected | reconnecting | idle
     this.cooldownUntil = null;
     this.lastProbeAt = null;
     this.lastError = '';
@@ -119,9 +120,41 @@ export class BaseWorkerAdapter {
   async shutdown() {}
 
   /**
+   * 强制断开清理并重新连接 / 探活恢复
+   */
+  async reconnect() {
+    this.connectionState = 'reconnecting';
+    await this.shutdown();
+    this.cooldownUntil = null;
+    this.lastError = '';
+    if (this.status !== 'running') this.status = 'idle';
+    if (this.authStatus === 'need_login' || this.authStatus === 'invalid_key') {
+      this.authStatus = 'unknown';
+    }
+    return this.probe({ verifyAuth: false });
+  }
+
+  /**
    * 供 UI / MCP / CLI 使用的脱敏快照（绝对不含任何 apiKey）
    */
-  getSnapshot(todayWorkerStats = null) {
+  getSnapshot(todayWorkerStats = null, totalWorkerStats = null) {
+    const normalizeStats = (s) => {
+      const base = s || { jobs: 0, ok: 0, fail: 0, tokensIn: 0, tokensOut: 0, costCny: 0 };
+      const jobs = base.jobs || 0;
+      const ok = base.ok || 0;
+      const fail = base.fail || 0;
+      const successRate = jobs > 0 ? Number(((ok / jobs) * 100).toFixed(1)) : null;
+      return {
+        jobs,
+        ok,
+        fail,
+        successRate,
+        tokensIn: base.tokensIn || 0,
+        tokensOut: base.tokensOut || 0,
+        costCny: base.costCny || 0,
+      };
+    };
+
     const running = this.activeJobs > 0;
     let derivedStatus = this.status;
     if (!this.enabled) derivedStatus = 'offline';
@@ -149,6 +182,7 @@ export class BaseWorkerAdapter {
       availableModels: this.availableModels,
       authStatus: this.authStatus,
       status: derivedStatus,
+      connectionState: this.connectionState,
       activeJobs: this.activeJobs,
       currentJobIds: [...this.currentJobIds],
       activeTaskInfo: this.activeTaskInfo,
@@ -159,7 +193,8 @@ export class BaseWorkerAdapter {
       warnings: this.warnings,
       notes: this.notes,
       quota: this.quota,
-      todayStats: todayWorkerStats || { jobs: 0, ok: 0, fail: 0, tokensIn: 0, tokensOut: 0, costCny: 0 },
+      todayStats: normalizeStats(todayWorkerStats),
+      totalStats: normalizeStats(totalWorkerStats),
     };
   }
 }

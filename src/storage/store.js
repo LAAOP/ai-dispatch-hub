@@ -75,6 +75,39 @@ export class DispatchStore {
     return this.state.dailyStats[key];
   }
 
+  /**
+   * 汇总所有历史日期的累计统计（全局 + 分 Worker）
+   */
+  getTotalStats() {
+    const agg = {
+      totalJobs: 0,
+      succeededJobs: 0,
+      failedJobs: 0,
+      estimatedPaidCny: 0,
+      byWorker: {},
+    };
+    for (const day of Object.values(this.state.dailyStats || {})) {
+      if (!day || typeof day !== 'object') continue;
+      agg.totalJobs += day.totalJobs || 0;
+      agg.succeededJobs += day.succeededJobs || 0;
+      agg.failedJobs += day.failedJobs || 0;
+      agg.estimatedPaidCny = Number((agg.estimatedPaidCny + (day.estimatedPaidCny || 0)).toFixed(6));
+      for (const [wid, ws] of Object.entries(day.byWorker || {})) {
+        if (!agg.byWorker[wid]) {
+          agg.byWorker[wid] = { jobs: 0, ok: 0, fail: 0, tokensIn: 0, tokensOut: 0, costCny: 0 };
+        }
+        const t = agg.byWorker[wid];
+        t.jobs += ws.jobs || 0;
+        t.ok += ws.ok || 0;
+        t.fail += ws.fail || 0;
+        t.tokensIn += ws.tokensIn || 0;
+        t.tokensOut += ws.tokensOut || 0;
+        t.costCny = Number((t.costCny + (ws.costCny || 0)).toFixed(6));
+      }
+    }
+    return agg;
+  }
+
   recordJobCompletion({ workerId, ok, tokensIn = 0, tokensOut = 0, estimatedCostCny = 0 }) {
     const stats = this.getTodayStats();
     stats.totalJobs += 1;

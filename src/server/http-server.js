@@ -126,14 +126,18 @@ export function createHubHttpServer(hub, { publicDir } = {}) {
         return sendJson(res, 201, { worker });
       }
 
-      // 单个 Worker 操作（更新配置、单独探活、打开登录终端、删除自定义）
-      const workerMatch = pathname.match(/^\/api\/workers\/([^/]+)(\/probe|\/open-login)?$/);
+      // 单个 Worker 操作（更新配置、单独探活、一键重连、打开登录终端、删除自定义）
+      const workerMatch = pathname.match(/^\/api\/workers\/([^/]+)(\/probe|\/reconnect|\/open-login)?$/);
       if (workerMatch) {
         const workerId = decodeURIComponent(workerMatch[1]);
         const sub = workerMatch[2] || '';
         if (method === 'POST' && sub === '/probe') {
           const body = await readJsonBody(req);
           const worker = await hub.probeWorker(workerId, { verifyAuth: Boolean(body.verifyAuth) });
+          return sendJson(res, 200, { worker });
+        }
+        if (method === 'POST' && sub === '/reconnect') {
+          const worker = await hub.reconnectWorker(workerId);
           return sendJson(res, 200, { worker });
         }
         if (method === 'POST' && sub === '/open-login') {

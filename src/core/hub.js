@@ -188,9 +188,10 @@ export class DispatchHub extends EventEmitter {
 
   getWorkerSnapshots() {
     const today = this.store.getTodayStats();
+    const total = this.store.getTotalStats();
     const out = [];
     for (const worker of this.workers.values()) {
-      const snap = worker.getSnapshot(today.byWorker[worker.id] || null);
+      const snap = worker.getSnapshot(today.byWorker[worker.id] || null, total.byWorker[worker.id] || null);
       snap.effectiveCostTier = getEffectiveCostTier(snap);
       snap.lockedByMode = this.mode === ROUTING_MODES.FREE_ONLY && snap.effectiveCostTier === 'paid';
       out.push(snap);
@@ -200,6 +201,7 @@ export class DispatchHub extends EventEmitter {
 
   getOverview() {
     const today = this.store.getTodayStats();
+    const total = this.store.getTotalStats();
     return {
       hub: {
         startedAt: this.startedAt,
@@ -213,6 +215,7 @@ export class DispatchHub extends EventEmitter {
         activeLocks: this.lockManager.snapshot(),
       },
       todayStats: today,
+      totalStats: total,
       workers: this.getWorkerSnapshots(),
       jobs: this.store.listJobs(60),
     };
@@ -224,7 +227,23 @@ export class DispatchHub extends EventEmitter {
     await w.probe({ verifyAuth });
     this.emitSnapshot('worker_probed');
     this.#tickQueue();
-    return w.getSnapshot(this.store.getTodayStats().byWorker[w.id] || null);
+    return w.getSnapshot(
+      this.store.getTodayStats().byWorker[w.id] || null,
+      this.store.getTotalStats().byWorker[w.id] || null
+    );
+  }
+
+  async reconnectWorker(workerId) {
+    const w = this.workers.get(workerId);
+    if (!w) throw new Error(`未找到 Worker: ${workerId}`);
+    this.emitSnapshot('worker_reconnecting');
+    await w.reconnect();
+    this.emitSnapshot('worker_reconnected');
+    this.#tickQueue();
+    return w.getSnapshot(
+      this.store.getTodayStats().byWorker[w.id] || null,
+      this.store.getTotalStats().byWorker[w.id] || null
+    );
   }
 
   async probeAll({ verifyAuth = false } = {}) {
