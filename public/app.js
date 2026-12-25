@@ -1,10 +1,10 @@
-import { renderWorkerDeskScene } from './avatar.js';
+import { renderWorkerDeskScene, renderWorkerMiniAvatar } from './avatar.js';
 
 const MODE_DESCRIPTIONS = {
-  free_only: '纯免费模式：Antigravity / Codex 只能派活给永久免费或官方赠送余额 > 0 的工位，付费余额已锁死。',
-  free_first: '免费优先模式：优先派给空闲免费/赠送工位；免费池忙碌、401 或额度耗尽时自动切付费工位兜底。',
-  all_available: '全开并发模式：代码工程派给 Agent 工位，纯文本/分析/翻译/文档自动分流给高速 API 并发。',
-  pinned: '指定模式：仅执行主 AI 显式指定目标工位的派活请求。',
+  free_only: '纯免费模式：只用免费/赠送工位，付费已锁 · 悬停查看详情',
+  free_first: '免费优先：免费忙/401 自动切付费 · 悬停查看详情',
+  all_available: '全开并发：按能力并发派活 · 悬停查看详情',
+  pinned: '指定模式：仅响应显式指定工位 · 悬停查看详情',
 };
 
 const AUTH_LABELS = {
@@ -16,11 +16,11 @@ const AUTH_LABELS = {
 };
 
 const STATUS_LABELS = {
-  idle: ['空闲待命', 'pill-green'],
-  running: ['正在干活', 'pill-blue'],
-  cooldown: ['限流冷却', 'pill-amber'],
-  quota_exhausted: ['额度耗尽', 'pill-red'],
-  error: ['连接异常', 'pill-red'],
+  idle: ['待命', 'pill-green'],
+  running: ['干活中', 'pill-blue'],
+  cooldown: ['冷却中', 'pill-amber'],
+  quota_exhausted: ['额度空', 'pill-red'],
+  error: ['异常', 'pill-red'],
   offline: ['离线', 'pill-muted'],
 };
 
@@ -43,6 +43,11 @@ let selectedJobId = '';
 let callerFilter = 'all';
 let statusFilter = 'all';
 let activeDetailTab = 'summary'; // summary | logs | prompt
+
+// 悬停详情浮层状态
+let hoveredWorkerId = '';
+let popoverHideTimer = null;
+let lastAnchorRect = null;
 
 const $ = (sel) => document.querySelector(sel);
 
@@ -107,7 +112,7 @@ function renderAll(state) {
   document.querySelectorAll('#modeGroup .mode-btn').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.mode === hub.mode);
   });
-  $('#modeHint').textContent = MODE_DESCRIPTIONS[hub.mode] || '';
+  $('#modeHint').textContent = MODE_DESCRIPTIONS[hub.mode] || '悬停任意工位查看完整详情';
 
   const btnPause = $('#btnPause');
   btnPause.textContent = hub.paused ? '▶ 恢复派活' : '⏸ 紧急暂停';
@@ -131,17 +136,26 @@ function renderAll(state) {
   $('#metricJobs').textContent = `${todayOk}/${todayTotal} · ${todayRate}`;
   $('#metricBudget').textContent = `¥${(todayStats?.estimatedPaidCny || 0).toFixed(2)} / ¥${hub.dailyPaidBudgetCny}`;
   $('#metricTotalRate').textContent = `${allTotal} 单 · ${allRate}`;
+  $('#officeCountPill').textContent = `${readyWorkers}/${workers.length} 在岗`;
 
-  renderWorkers(workers);
+  renderWorkersList(workers);
   renderTargetOptions(workers);
   renderJobs(jobs);
+
+  // 若悬停详情浮层正开着，同步刷新内容
+  if (hoveredWorkerId && lastAnchorRect) {
+    const activeW = workers.find((x) => x.id === hoveredWorkerId);
+    if (activeW) renderWorkerPopover(activeW, lastAnchorRect);
+  }
 }
 
-function renderWorkers(workers) {
-  const grid = $('#workersGrid');
-  grid.innerHTML = workers
+/**
+ * 右侧栏位：条目化紧凑工位列表
+ */
+function renderWorkersList(workers) {
+  const container = $('#workersGrid');
+  container.innerHTML = workers
     .map((w) => {
-      const [authText, authCls] = AUTH_LABELS[w.authStatus] || AUTH_LABELS.unknown;
       const [stText, stCls] = STATUS_LABELS[w.status] || STATUS_LABELS.offline;
       const [tierText, tierCls] = TIER_LABELS[w.effectiveCostTier || w.costTier] || TIER_LABELS.paid;
       const needsReconnect =
@@ -151,170 +165,320 @@ function renderWorkers(workers) {
           w.authStatus === 'invalid_key' ||
           (w.adapter === 'workbuddy-acp' && w.connectionState === 'disconnected'));
 
-      const cardCls = [
-        'worker-card',
+      const rowCls = [
+        'worker-row',
         w.status === 'running' ? 'is-running' : '',
         needsReconnect ? 'is-error' : '',
         w.lockedByMode ? 'is-locked' : '',
         !w.enabled ? 'is-disabled' : '',
+        w.id === hoveredWorkerId ? 'is-hovered' : '',
       ]
         .filter(Boolean)
         .join(' ');
 
-      const models =
-        Array.isArray(w.availableModels) && w.availableModels.length
-          ? [...w.availableModels]
-          : w.model
-          ? [{ id: w.model, label: w.model, isFree: w.costTier === 'free' }]
-          : [];
-      if (w.model && !models.some((m) => m.id === w.model)) {
-        models.unshift({ id: w.model, label: w.model, isFree: false });
-      }
-      const modelOptions = models
-        .map(
-          (m) =>
-            `<option value="${esc(m.id)}" ${m.id === w.model ? 'selected' : ''}>${m.isFree ? '🆓 ' : ''}${esc(
-              m.label || m.id
-            )}</option>`
-        )
-        .join('');
+      const total = w.totalStats || { jobs: 0, ok: 0, fail: 0, successRate: null, tokensIn: 0, tokensOut: 0, costCny: 0 };
+      const totalRateLabel = total.successRate !== null ? `${total.successRate}%` : '—';
+      const totalTokens = formatTokens((total.tokensIn || 0) + (total.tokensOut || 0));
 
-      const deskHtml = renderWorkerDeskScene(w, esc);
-
-      const liveHtml = w.activeTaskInfo
-        ? `<div class="live-work-box">
-             <div class="live-work-head">
-               <span>⚡ ${esc(w.activeTaskInfo.caller || 'AI')} 派单：${esc(w.activeTaskInfo.title)}</span>
+      const quickAction = needsReconnect
+        ? `<div class="row-quick-bar">
+             <button class="btn-mini btn-reconnect js-reconnect-one" data-id="${esc(w.id)}">🔌 一键重连</button>
+             ${
+               w.authStatus === 'need_login' && w.loginHint?.command
+                 ? `<button class="btn-mini js-open-login" data-id="${esc(w.id)}">💻 去登录</button>`
+                 : ''
+             }
+           </div>`
+        : w.activeTaskInfo
+        ? `<div class="live-work-box" style="margin-top:2px;padding:4px 7px">
+             <div class="live-work-head" style="font-size:11px">
+               <span>⚡ ${esc(w.activeTaskInfo.title.slice(0, 16))}</span>
                <span class="js-elapsed" data-start="${esc(w.activeTaskInfo.startedAt)}">${formatElapsed(
             w.activeTaskInfo.startedAt
           )}</span>
              </div>
-             <div class="live-work-action">▸ ${esc(w.activeTaskInfo.lastAction || '执行中...')}</div>
            </div>`
         : '';
 
-      const warnHtml = (w.warnings || [])
-        .map((msg) => `<div class="alert-banner alert-warn">⚠️ ${esc(msg)}</div>`)
-        .join('');
-
-      const needLoginActions =
-        w.authStatus === 'need_login' && w.loginHint?.command
-          ? `<div class="login-helper">
-               <button class="btn-mini js-copy-login" data-id="${esc(w.id)}">📋 复制重登命令</button>
-               <button class="btn-mini js-open-login" data-id="${esc(w.id)}">💻 打开登录终端</button>
-               <button class="btn-mini btn-reconnect js-reconnect-one" data-id="${esc(w.id)}">🔌 登完一键重连</button>
-             </div>`
-          : '';
-
-      const errHtml = w.lastError
-        ? `<div class="alert-banner alert-err">❌ ${esc(w.lastError)}${needLoginActions}</div>`
-        : '';
-
-      const today = w.todayStats || { jobs: 0, ok: 0, fail: 0, successRate: null, tokensIn: 0, tokensOut: 0, costCny: 0 };
-      const total = w.totalStats || { jobs: 0, ok: 0, fail: 0, successRate: null, tokensIn: 0, tokensOut: 0, costCny: 0 };
-      const todayTokens = formatTokens((today.tokensIn || 0) + (today.tokensOut || 0));
-      const totalTokens = formatTokens((total.tokensIn || 0) + (total.tokensOut || 0));
-      const todayRateLabel = today.successRate !== null ? `${today.successRate}%` : '—';
-      const totalRateLabel = total.successRate !== null ? `${total.successRate}%` : '—';
-      const costText =
-        w.effectiveCostTier === 'free'
-          ? '免费 ¥0'
-          : total.costCny > 0
-          ? `估算 ¥${total.costCny.toFixed(3)}`
-          : '估算 ¥0.00';
-
-      const connBadge =
-        w.adapter === 'workbuddy-acp'
-          ? w.connectionState === 'connected'
-            ? '<span class="pill pill-green">🔗 ACP 常驻在线</span>'
-            : w.connectionState === 'reconnecting'
-            ? '<span class="pill pill-blue">🔄 重连中</span>'
-            : '<span class="pill pill-amber">🔌 ACP 未连接</span>'
-          : '';
-
       return `
-        <article class="${cardCls}" data-worker-id="${esc(w.id)}">
-          <div class="card-top">
-            <div>
-              <div class="worker-title">${esc(w.name)}</div>
-              <div class="worker-id">${esc(w.id)} · 并发 ${w.activeJobs}/${w.maxConcurrency}</div>
+        <article class="${rowCls}" data-worker-id="${esc(w.id)}" tabindex="0">
+          ${renderWorkerMiniAvatar(w)}
+          <div class="row-main">
+            <div class="row-top">
+              <div class="row-name" title="${esc(w.name)}">${esc(w.name)}</div>
+              <span class="pill ${stCls}" style="padding:1px 6px;font-size:10.5px">${
+        w.lockedByMode ? '🔒 锁' : `● ${stText}`
+      }</span>
             </div>
-            <label style="display:flex;align-items:center;gap:5px;font-size:12px;cursor:pointer;color:var(--muted)">
-              <input type="checkbox" class="js-toggle-worker" data-id="${esc(w.id)}" ${w.enabled ? 'checked' : ''} />
-              启用
-            </label>
-          </div>
 
-          ${deskHtml}
-
-          <div class="badges">
-            <span class="pill ${authCls}">🔑 ${authText}</span>
-            <span class="pill ${stCls}">● ${stText}</span>
-            <span class="pill ${tierCls}">${tierText}</span>
-            ${connBadge}
-            ${w.lockedByMode ? '<span class="pill pill-amber">🔒 纯免费模式锁定</span>' : ''}
-          </div>
-
-          ${liveHtml}
-
-          <div class="kv-grid">
-            <span class="kv-k">当前模型</span>
-            <div>
-              ${
-                models.length
-                  ? `<select class="model-select js-model-select" data-id="${esc(w.id)}">${modelOptions}</select>`
-                  : `<span class="worker-id">${esc(w.model || 'default')}</span>`
-              }
+            <div class="row-sub">
+              <span class="row-model" title="${esc(w.model || 'default')}">${esc(w.model || 'default')}</span>
+              <span class="pill ${tierCls}" style="padding:0 5px;font-size:10px">${tierText}</span>
             </div>
-          </div>
 
-          <div class="quota-box">
-            <div class="quota-main">${esc(w.quota?.label || '待探测')}</div>
-            <div class="stats-rows">
-              <div class="stat-line">
-                <span>今日：<strong>${today.jobs} 单</strong> (${today.ok}✓ / ${today.fail}✗) · Tokens <strong>${todayTokens}</strong></span>
-                <span class="pill ${rateClass(today.successRate)}" style="padding:0 6px;font-size:10.5px">今日 ${todayRateLabel}</span>
-              </div>
-              <div class="rate-bar-track">
-                <div class="rate-bar-fill ${rateBarClass(total.successRate)}" style="width:${
+            <div class="row-quota-line" title="${esc(w.quota?.label || '')}">${esc(w.quota?.label || '待探测')}</div>
+
+            <div class="rate-bar-track">
+              <div class="rate-bar-fill ${rateBarClass(total.successRate)}" style="width:${
         total.successRate ?? 100
-      }%;opacity:${total.jobs > 0 ? 1 : 0.2}"></div>
-              </div>
-              <div class="stat-line">
-                <span>总计：<strong>${total.jobs} 单</strong> (${total.ok}✓ / ${total.fail}✗) · Tokens ${totalTokens} · ${costText}</span>
-                <span class="pill ${rateClass(total.successRate)}" style="padding:0 6px;font-size:10.5px">总成功率 ${totalRateLabel}</span>
-              </div>
+      }%;opacity:${total.jobs > 0 ? 1 : 0.18}"></div>
             </div>
-          </div>
 
-          ${warnHtml}
-          ${errHtml}
+            <div class="row-rate-line">
+              <span>${total.jobs} 单 · Tok ${totalTokens} · 并发 ${w.activeJobs}/${w.maxConcurrency}</span>
+              <strong style="color:${
+                total.successRate === null
+                  ? 'var(--muted)'
+                  : total.successRate >= 90
+                  ? '#34d399'
+                  : total.successRate >= 70
+                  ? '#fbbf24'
+                  : '#f87171'
+              }">胜率 ${totalRateLabel}</strong>
+            </div>
 
-          <div class="card-actions">
-            ${
-              needsReconnect || w.adapter === 'workbuddy-acp'
-                ? `<button class="btn-mini ${needsReconnect ? 'btn-reconnect' : ''} js-reconnect-one" data-id="${esc(
-                    w.id
-                  )}">🔌 一键重连</button>`
-                : ''
-            }
-            <button class="btn-mini js-probe-one" data-id="${esc(w.id)}">🔄 刷新探测</button>
-            ${
-              ['cooldown', 'quota_exhausted', 'error'].includes(w.status)
-                ? `<button class="btn-mini js-clear-cd" data-id="${esc(w.id)}">解除熔断</button>`
-                : ''
-            }
-            ${
-              w.isCustom
-                ? `<button class="btn-mini btn-danger js-delete-worker" data-id="${esc(w.id)}">删除</button>`
-                : ''
-            }
+            ${quickAction}
           </div>
         </article>
       `;
     })
     .join('');
 }
+
+/**
+ * 悬停详情浮层：在条目正左侧展开完整工位剧场、模型下拉、今日/总成功率与操作按钮
+ */
+function renderWorkerPopover(w, anchorRect) {
+  const pop = $('#workerPopover');
+  const [authText, authCls] = AUTH_LABELS[w.authStatus] || AUTH_LABELS.unknown;
+  const [stText, stCls] = STATUS_LABELS[w.status] || STATUS_LABELS.offline;
+  const [tierText, tierCls] = TIER_LABELS[w.effectiveCostTier || w.costTier] || TIER_LABELS.paid;
+
+  const needsReconnect =
+    w.enabled &&
+    (w.status === 'error' ||
+      w.authStatus === 'need_login' ||
+      w.authStatus === 'invalid_key' ||
+      (w.adapter === 'workbuddy-acp' && w.connectionState === 'disconnected'));
+
+  const models =
+    Array.isArray(w.availableModels) && w.availableModels.length
+      ? [...w.availableModels]
+      : w.model
+      ? [{ id: w.model, label: w.model, isFree: w.costTier === 'free' }]
+      : [];
+  if (w.model && !models.some((m) => m.id === w.model)) {
+    models.unshift({ id: w.model, label: w.model, isFree: false });
+  }
+  const modelOptions = models
+    .map(
+      (m) =>
+        `<option value="${esc(m.id)}" ${m.id === w.model ? 'selected' : ''}>${m.isFree ? '🆓 ' : ''}${esc(
+          m.label || m.id
+        )}</option>`
+    )
+    .join('');
+
+  const today = w.todayStats || { jobs: 0, ok: 0, fail: 0, successRate: null, tokensIn: 0, tokensOut: 0, costCny: 0 };
+  const total = w.totalStats || { jobs: 0, ok: 0, fail: 0, successRate: null, tokensIn: 0, tokensOut: 0, costCny: 0 };
+  const todayTokens = formatTokens((today.tokensIn || 0) + (today.tokensOut || 0));
+  const totalTokens = formatTokens((total.tokensIn || 0) + (total.tokensOut || 0));
+  const todayRateLabel = today.successRate !== null ? `${today.successRate}%` : '—';
+  const totalRateLabel = total.successRate !== null ? `${total.successRate}%` : '—';
+  const costText =
+    w.effectiveCostTier === 'free'
+      ? '免费 ¥0'
+      : total.costCny > 0
+      ? `估算 ¥${total.costCny.toFixed(3)}`
+      : '估算 ¥0.00';
+
+  const connBadge =
+    w.adapter === 'workbuddy-acp'
+      ? w.connectionState === 'connected'
+        ? '<span class="pill pill-green">🔗 ACP 常驻在线</span>'
+        : w.connectionState === 'reconnecting'
+        ? '<span class="pill pill-blue">🔄 重连中</span>'
+        : '<span class="pill pill-amber">🔌 ACP 未连接</span>'
+      : '';
+
+  const warnHtml = (w.warnings || [])
+    .map((msg) => `<div class="alert-banner alert-warn">⚠️ ${esc(msg)}</div>`)
+    .join('');
+
+  const needLoginActions =
+    w.authStatus === 'need_login' && w.loginHint?.command
+      ? `<div class="login-helper">
+           <button class="btn-mini js-copy-login" data-id="${esc(w.id)}">📋 复制重登命令</button>
+           <button class="btn-mini js-open-login" data-id="${esc(w.id)}">💻 打开登录终端</button>
+           <button class="btn-mini btn-reconnect js-reconnect-one" data-id="${esc(w.id)}">🔌 登完一键重连</button>
+         </div>`
+      : '';
+
+  const errHtml = w.lastError
+    ? `<div class="alert-banner alert-err">❌ ${esc(w.lastError)}${needLoginActions}</div>`
+    : '';
+
+  const liveHtml = w.activeTaskInfo
+    ? `<div class="live-work-box">
+         <div class="live-work-head">
+           <span>⚡ ${esc(w.activeTaskInfo.caller || 'AI')} 派单：${esc(w.activeTaskInfo.title)}</span>
+           <span class="js-elapsed" data-start="${esc(w.activeTaskInfo.startedAt)}">${formatElapsed(
+        w.activeTaskInfo.startedAt
+      )}</span>
+         </div>
+         <div class="live-work-action">▸ ${esc(w.activeTaskInfo.lastAction || '执行中...')}</div>
+       </div>`
+    : '';
+
+  pop.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px">
+      <div>
+        <div style="font-size:15px;font-weight:700">${esc(w.name)}</div>
+        <div class="worker-id">${esc(w.id)} · ${esc(w.adapter)} · 并发 ${w.activeJobs}/${w.maxConcurrency}</div>
+      </div>
+      <label style="display:flex;align-items:center;gap:5px;font-size:12px;cursor:pointer;color:var(--muted)">
+        <input type="checkbox" class="js-toggle-worker" data-id="${esc(w.id)}" ${w.enabled ? 'checked' : ''} />
+        启用
+      </label>
+    </div>
+
+    ${renderWorkerDeskScene(w, esc)}
+
+    <div class="badges">
+      <span class="pill ${authCls}">🔑 ${authText}</span>
+      <span class="pill ${stCls}">● ${stText}</span>
+      <span class="pill ${tierCls}">${tierText}</span>
+      ${connBadge}
+      ${w.lockedByMode ? '<span class="pill pill-amber">🔒 纯免费模式锁定</span>' : ''}
+    </div>
+
+    ${liveHtml}
+
+    <div class="kv-grid">
+      <span class="kv-k">当前模型</span>
+      <div>
+        ${
+          models.length
+            ? `<select class="model-select js-model-select" data-id="${esc(w.id)}">${modelOptions}</select>`
+            : `<span class="worker-id">${esc(w.model || 'default')}</span>`
+        }
+      </div>
+      <span class="kv-k">擅长能力</span>
+      <span style="font-size:11.5px;color:var(--muted)">${esc((w.capabilities || []).join(' / '))}</span>
+    </div>
+
+    <div class="quota-box">
+      <div class="quota-main">${esc(w.quota?.label || '待探测')}</div>
+      <div class="stats-rows">
+        <div class="stat-line">
+          <span>今日：<strong>${today.jobs} 单</strong> (${today.ok}✓ / ${today.fail}✗) · Tok <strong>${todayTokens}</strong></span>
+          <span class="pill ${rateClass(today.successRate)}" style="padding:0 6px;font-size:10.5px">今日 ${todayRateLabel}</span>
+        </div>
+        <div class="rate-bar-track">
+          <div class="rate-bar-fill ${rateBarClass(total.successRate)}" style="width:${
+    total.successRate ?? 100
+  }%;opacity:${total.jobs > 0 ? 1 : 0.2}"></div>
+        </div>
+        <div class="stat-line">
+          <span>总计：<strong>${total.jobs} 单</strong> (${total.ok}✓ / ${total.fail}✗) · Tok ${totalTokens} · ${costText}</span>
+          <span class="pill ${rateClass(total.successRate)}" style="padding:0 6px;font-size:10.5px">总胜率 ${totalRateLabel}</span>
+        </div>
+      </div>
+    </div>
+
+    ${warnHtml}
+    ${errHtml}
+
+    <div class="card-actions">
+      ${
+        needsReconnect || w.adapter === 'workbuddy-acp'
+          ? `<button class="btn-mini ${needsReconnect ? 'btn-reconnect' : ''} js-reconnect-one" data-id="${esc(
+              w.id
+            )}">🔌 一键重连</button>`
+          : ''
+      }
+      <button class="btn-mini js-probe-one" data-id="${esc(w.id)}">🔄 刷新探测</button>
+      ${
+        ['cooldown', 'quota_exhausted', 'error'].includes(w.status)
+          ? `<button class="btn-mini js-clear-cd" data-id="${esc(w.id)}">解除熔断</button>`
+          : ''
+      }
+      ${
+        w.isCustom
+          ? `<button class="btn-mini btn-danger js-delete-worker" data-id="${esc(w.id)}">删除</button>`
+          : ''
+      }
+    </div>
+  `;
+
+  pop.classList.remove('hidden');
+
+  // 精准定位在条目正左侧，自动防出屏
+  const popRect = pop.getBoundingClientRect();
+  const margin = 12;
+  let left = anchorRect.left - popRect.width - 10;
+  if (left < margin) {
+    // 窄屏时改为锚定条目下方
+    left = Math.max(margin, Math.min(window.innerWidth - popRect.width - margin, anchorRect.left));
+  }
+  let top = anchorRect.top - 12;
+  if (top + popRect.height > window.innerHeight - margin) {
+    top = Math.max(margin, window.innerHeight - popRect.height - margin);
+  }
+  if (top < margin) top = margin;
+
+  pop.style.left = `${Math.round(left)}px`;
+  pop.style.top = `${Math.round(top)}px`;
+}
+
+function scheduleHidePopover() {
+  clearTimeout(popoverHideTimer);
+  popoverHideTimer = setTimeout(() => {
+    hoveredWorkerId = '';
+    lastAnchorRect = null;
+    $('#workerPopover').classList.add('hidden');
+    document.querySelectorAll('.worker-row.is-hovered').forEach((el) => el.classList.remove('is-hovered'));
+  }, 180);
+}
+
+function cancelHidePopover() {
+  clearTimeout(popoverHideTimer);
+}
+
+function showPopoverForRow(rowEl) {
+  if (!rowEl || !currentState) return;
+  const id = rowEl.dataset.workerId;
+  const worker = currentState.workers.find((x) => x.id === id);
+  if (!worker) return;
+  cancelHidePopover();
+  hoveredWorkerId = id;
+  lastAnchorRect = rowEl.getBoundingClientRect();
+  document.querySelectorAll('.worker-row.is-hovered').forEach((el) => el.classList.remove('is-hovered'));
+  rowEl.classList.add('is-hovered');
+  renderWorkerPopover(worker, lastAnchorRect);
+}
+
+// 右侧条目悬停 / 聚焦弹出详情浮层
+$('#workersGrid').addEventListener('mouseover', (e) => {
+  const row = e.target.closest('.worker-row');
+  if (row && row.dataset.workerId !== hoveredWorkerId) {
+    showPopoverForRow(row);
+  } else if (row) {
+    cancelHidePopover();
+  }
+});
+
+$('#workersGrid').addEventListener('mouseleave', () => {
+  scheduleHidePopover();
+});
+
+$('#workersGrid').addEventListener('focusin', (e) => {
+  const row = e.target.closest('.worker-row');
+  if (row) showPopoverForRow(row);
+});
+
+$('#workerPopover').addEventListener('mouseenter', cancelHidePopover);
+$('#workerPopover').addEventListener('mouseleave', scheduleHidePopover);
 
 function renderTargetOptions(workers) {
   const sel = $('#inputTargetWorker');
@@ -381,7 +545,7 @@ function renderJobs(allJobs) {
             <span>${formatCallerBadge(j.caller)} → <strong>${esc(
         j.assignedWorkerName || j.assignedWorker || '排队分配中'
       )}</strong></span>
-            <span class="pill ${stCls}" style="padding:0 6px;font-size:10.5px">${stText}</span>
+            <span class="pill ${stCls}" style="padding:0 6px;font-size:10px">${stText}</span>
           </div>
           <div class="job-item-meta">
             <span>${filesCount > 0 ? `改动 ${filesCount} 文件` : esc(j.taskType)} ${durationTag ? `· ⏱ ${durationTag}` : ''} ${verifyTag}</span>
@@ -443,7 +607,11 @@ function renderJobDetail(job) {
             r.verify.ok ? 'background:rgba(16,185,129,0.12);border-color:rgba(16,185,129,0.35);color:#6ee7b7' : ''
           }">
              自动验收：<strong>${r.verify.ok ? '✅ PASS' : `❌ FAIL (exit=${r.verify.exitCode})`}</strong>
-             ${r.verify.outputSummary ? `<div style="margin-top:4px;font-family:var(--mono);font-size:11px">${esc(r.verify.outputSummary)}</div>` : ''}
+             ${
+               r.verify.outputSummary
+                 ? `<div style="margin-top:4px;font-family:var(--mono);font-size:11px">${esc(r.verify.outputSummary)}</div>`
+                 : ''
+             }
            </div>`
         : '';
 
@@ -588,28 +756,11 @@ $('#btnEditBudget').addEventListener('click', async () => {
   }
 });
 
-// 工位卡片交互
-$('#workersGrid').addEventListener('change', async (e) => {
-  const toggle = e.target.closest('.js-toggle-worker');
-  if (toggle) {
-    await api(`/api/workers/${encodeURIComponent(toggle.dataset.id)}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ enabled: toggle.checked }),
-    });
-    return;
-  }
-  const sel = e.target.closest('.js-model-select');
-  if (sel) {
-    await api(`/api/workers/${encodeURIComponent(sel.dataset.id)}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ model: sel.value }),
-    });
-  }
-});
-
-$('#workersGrid').addEventListener('click', async (e) => {
+// 统一委托右侧条目栏 + 浮层内的所有工位操作
+async function handleWorkerActionClick(e) {
   const reconnectBtn = e.target.closest('.js-reconnect-one');
   if (reconnectBtn) {
+    e.stopPropagation();
     const prev = reconnectBtn.textContent;
     reconnectBtn.disabled = true;
     reconnectBtn.textContent = '🔄 重连中...';
@@ -660,6 +811,7 @@ $('#workersGrid').addEventListener('click', async (e) => {
   }
   const openLogin = e.target.closest('.js-open-login');
   if (openLogin) {
+    e.stopPropagation();
     try {
       await api(`/api/workers/${encodeURIComponent(openLogin.dataset.id)}/open-login`, { method: 'POST' });
     } catch (err) {
@@ -670,8 +822,31 @@ $('#workersGrid').addEventListener('click', async (e) => {
   const delBtn = e.target.closest('.js-delete-worker');
   if (delBtn && confirm(`确定删除自定义工具 ${delBtn.dataset.id} 吗？`)) {
     await api(`/api/workers/${encodeURIComponent(delBtn.dataset.id)}`, { method: 'DELETE' });
+    scheduleHidePopover();
   }
-});
+}
+
+async function handleWorkerControlChange(e) {
+  const toggle = e.target.closest('.js-toggle-worker');
+  if (toggle) {
+    await api(`/api/workers/${encodeURIComponent(toggle.dataset.id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled: toggle.checked }),
+    });
+    return;
+  }
+  const sel = e.target.closest('.js-model-select');
+  if (sel) {
+    await api(`/api/workers/${encodeURIComponent(sel.dataset.id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ model: sel.value }),
+    });
+  }
+}
+
+$('#workersGrid').addEventListener('click', handleWorkerActionClick);
+$('#workerPopover').addEventListener('click', handleWorkerActionClick);
+$('#workerPopover').addEventListener('change', handleWorkerControlChange);
 
 // 流水线筛选与 Tab 切换
 $('#callerFilter').addEventListener('click', (e) => {

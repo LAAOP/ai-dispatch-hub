@@ -296,3 +296,70 @@ export function renderWorkerDeskScene(worker, escFn) {
     </div>
   `;
 }
+
+
+/**
+ * 紧凑条目专用迷你动态工位头像（76x60px，保留敲键盘/喝咖啡/打盹/求救动画）
+ */
+export function renderWorkerMiniAvatar(worker) {
+  const persona = getPersona(worker);
+  const { mood, moodClass } = resolveAvatarMood(worker);
+  const isDisabled = mood === 'disabled';
+
+  const body = isDisabled
+    ? `<rect x="20" y="24" width="36" height="18" rx="4" fill="#1e293b" stroke="#334155" stroke-width="1.2"/>
+       <text x="38" y="36" text-anchor="middle" fill="#94a3b8" font-size="8.5" font-family="sans-serif">下班</text>`
+    : `<g class="avatar-body ${moodClass}">
+         <path d="M22 52 C22 36, 54 36, 54 52 Z" fill="${persona.hoodie}"/>
+         <circle cx="38" cy="23" r="12" fill="${persona.skin}"/>
+         <path d="M26 21 C26 10, 50 10, 50 21 C46 15, 30 15, 26 21 Z" fill="${persona.hair}"/>
+         ${
+           mood === 'locked'
+             ? `<rect x="28" y="21" width="20" height="6" rx="3" fill="#6366f1"/>`
+             : `<g class="avatar-eyes">
+                  <circle cx="33.5" cy="24" r="1.6" fill="#0f172a"/>
+                  <circle cx="42.5" cy="24" r="1.6" fill="#0f172a"/>
+                </g>`
+         }
+         ${
+           persona.accessory === 'headphones' && mood !== 'locked'
+             ? `<path d="M24 23 C24 9, 52 9, 52 23" fill="none" stroke="${persona.accent}" stroke-width="2.4"/>
+                <rect x="21" y="20" width="4.5" height="9" rx="2" fill="${persona.accent}"/>
+                <rect x="50.5" y="20" width="4.5" height="9" rx="2" fill="${persona.accent}"/>`
+             : persona.accessory === 'halo' && mood !== 'locked'
+             ? `<ellipse cx="38" cy="7" rx="10" ry="2.5" fill="none" stroke="${persona.accent}" stroke-width="1.8"/>`
+             : ''
+         }
+         ${
+           mood === 'working'
+             ? `<circle cx="24" cy="49" r="3.6" fill="${persona.skin}" class="hand-left"/>
+                <circle cx="36" cy="49" r="3.6" fill="${persona.skin}" class="hand-right"/>`
+             : ''
+         }
+       </g>`;
+
+  const badgeIcon =
+    mood === 'working'
+      ? `<rect x="6" y="47" width="24" height="4" rx="2" fill="${persona.accent}" class="code-line l1"/>`
+      : mood === 'idle'
+      ? `<rect x="56" y="39" width="9" height="10" rx="2" fill="#f8fafc"/>
+         <path d="M60 36 Q59 32 61 29" fill="none" stroke="#94a3b8" stroke-width="1.3" class="steam s1"/>`
+      : mood === 'locked'
+      ? `<text x="53" y="18" fill="#a5b4fc" font-size="10" font-weight="bold" font-family="monospace" class="zzz-float">Z</text>`
+      : mood === 'error'
+      ? `<circle cx="63" cy="14" r="6" fill="#ef4444" class="svg-alert-flash"/>
+         <text x="63" y="17.5" text-anchor="middle" fill="#fff" font-size="9" font-weight="bold">!</text>`
+      : mood === 'cooldown'
+      ? `<path d="M58 14 Q62 19 58 23 Q54 19 58 14 Z" fill="#38bdf8" class="sweat-drop"/>`
+      : '';
+
+  return `
+    <div class="mini-avatar-box ${moodClass}">
+      <svg viewBox="0 0 76 58" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+        ${body}
+        <rect x="6" y="51" width="64" height="5" rx="2.5" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+        ${badgeIcon}
+      </svg>
+    </div>
+  `;
+}

@@ -42,7 +42,7 @@
     </header>
 
     <main class="container">
-      <!-- 顶部全局指标条 -->
+      <!-- 顶部全局指标条（保持原样） -->
       <section class="metrics-bar">
         <div class="metric-card">
           <div class="metric-label">在岗可派活 / 总工位</div>
@@ -69,46 +69,55 @@
         </div>
       </section>
 
-      <!-- 拟人化 AI 工位实时状态区 -->
-      <section class="section">
-        <div class="section-head">
-          <h2>🏢 AI 办公室 · 实时工位状态与额度池</h2>
-          <span class="hint" id="modeHint">当前策略加载中...</span>
-        </div>
-        <div id="workersGrid" class="workers-grid"></div>
-      </section>
-
-      <!-- 全宽老板观战级派活流水线 & 直播间 -->
-      <section class="panel feed-panel">
-        <div class="panel-head feed-head">
-          <div class="feed-title-wrap">
-            <h2>📺 派活流水线 · 老板观战直播大屏</h2>
-            <span class="hint" id="jobCountHint">共 0 条记录</span>
-          </div>
-          <div class="feed-filters">
-            <div class="filter-pills" id="callerFilter" aria-label="按来源筛选">
-              <button class="filter-btn active" data-caller="all">全部来源</button>
-              <button class="filter-btn" data-caller="antigravity">Antigravity</button>
-              <button class="filter-btn" data-caller="codex">Codex</button>
-              <button class="filter-btn" data-caller="other">其他/测试</button>
+      <!-- 主双栏工作区：左主（老板观战直播大屏） + 右侧独立滚动栏（条目化 AI 办公室） -->
+      <section class="main-split">
+        <!-- 左侧主视觉：派活流水线 & 老板观战直播大屏 -->
+        <div class="panel feed-panel">
+          <div class="panel-head feed-head">
+            <div class="feed-title-wrap">
+              <h2>📺 派活流水线 · 老板观战直播大屏</h2>
+              <span class="hint" id="jobCountHint">共 0 条记录</span>
             </div>
-            <div class="filter-pills" id="statusFilter" aria-label="按状态筛选">
-              <button class="filter-btn active" data-status="all">全部状态</button>
-              <button class="filter-btn" data-status="active">⚡ 进行中</button>
-              <button class="filter-btn" data-status="succeeded">✅ 已交付</button>
-              <button class="filter-btn" data-status="failed">❌ 失败</button>
+            <div class="feed-filters">
+              <div class="filter-pills" id="callerFilter" aria-label="按来源筛选">
+                <button class="filter-btn active" data-caller="all">全部来源</button>
+                <button class="filter-btn" data-caller="antigravity">Antigravity</button>
+                <button class="filter-btn" data-caller="codex">Codex</button>
+                <button class="filter-btn" data-caller="other">其他</button>
+              </div>
+              <div class="filter-pills" id="statusFilter" aria-label="按状态筛选">
+                <button class="filter-btn active" data-status="all">全部</button>
+                <button class="filter-btn" data-status="active">⚡ 进行中</button>
+                <button class="filter-btn" data-status="succeeded">✅ 已交付</button>
+                <button class="filter-btn" data-status="failed">❌ 失败</button>
+              </div>
             </div>
           </div>
-        </div>
 
-        <div class="feed-layout">
-          <div id="jobsList" class="jobs-list"></div>
-          <div id="jobDetail" class="job-detail">
-            <div class="empty-state">等待 Antigravity 或 Codex 派发任务，点击左侧工单即可观战实时进展与战果</div>
+          <div class="feed-layout">
+            <div id="jobsList" class="jobs-list"></div>
+            <div id="jobDetail" class="job-detail">
+              <div class="empty-state">等待 Antigravity 或 Codex 派发任务，点击左侧工单即可观战实时进展与战果</div>
+            </div>
           </div>
         </div>
+
+        <!-- 右侧独立栏位：可独立上下滚动的条目化 AI 办公室（悬停显示完整详情） -->
+        <aside class="panel office-sidebar" aria-label="AI 办公室工位池">
+          <div class="office-head">
+            <div>
+              <h2>🏢 AI 办公室</h2>
+              <div class="hint office-mode-hint" id="modeHint">悬停任意工位查看完整详情</div>
+            </div>
+            <span class="pill pill-muted" id="officeCountPill">0 工位</span>
+          </div>
+          <div id="workersGrid" class="workers-list"></div>
+        </aside>
       </section>
     </main>
+
+    <!-- 全局共享的工位悬停详情浮层（fixed 定位在右侧条目左方，彻底不被滚动条裁切） -->
+    <div id="workerPopover" class="worker-popover hidden" role="dialog" aria-label="工位详细信息"></div>
 
     <!-- 新增自定义 AI 工具弹窗 -->
     <div id="addWorkerModal" class="modal hidden" role="dialog" aria-modal="true">
