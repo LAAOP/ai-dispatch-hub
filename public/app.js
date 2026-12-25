@@ -176,7 +176,9 @@ function renderWorkersList(workers) {
         .filter(Boolean)
         .join(' ');
 
+      const today = w.todayStats || { jobs: 0, ok: 0, fail: 0, successRate: null, tokensIn: 0, tokensOut: 0, costCny: 0 };
       const total = w.totalStats || { jobs: 0, ok: 0, fail: 0, successRate: null, tokensIn: 0, tokensOut: 0, costCny: 0 };
+      const todayRateLabel = today.successRate !== null ? `${today.successRate}%` : '—';
       const totalRateLabel = total.successRate !== null ? `${total.successRate}%` : '—';
       const totalTokens = formatTokens((total.tokensIn || 0) + (total.tokensOut || 0));
 
@@ -225,7 +227,7 @@ function renderWorkersList(workers) {
             </div>
 
             <div class="row-rate-line">
-              <span>${total.jobs} 单 · Tok ${totalTokens} · 并发 ${w.activeJobs}/${w.maxConcurrency}</span>
+              <span>总 ${total.jobs} 单 (${total.ok}✓/${total.fail}✗) · Tok ${totalTokens}</span>
               <strong style="color:${
                 total.successRate === null
                   ? 'var(--muted)'
@@ -234,7 +236,7 @@ function renderWorkersList(workers) {
                   : total.successRate >= 70
                   ? '#fbbf24'
                   : '#f87171'
-              }">胜率 ${totalRateLabel}</strong>
+              }" title="今日成功率 ${todayRateLabel} / 总成功率 ${totalRateLabel}">成功率 ${totalRateLabel}</strong>
             </div>
 
             ${quickAction}
@@ -286,8 +288,8 @@ function renderWorkerPopover(w, anchorRect) {
   const todayRateLabel = today.successRate !== null ? `${today.successRate}%` : '—';
   const totalRateLabel = total.successRate !== null ? `${total.successRate}%` : '—';
   const costText =
-    w.effectiveCostTier === 'free'
-      ? '免费 ¥0'
+    w.effectiveCostTier === 'free' || w.effectiveCostTier === 'granted'
+      ? '免费/赠送 ¥0'
       : total.costCny > 0
       ? `估算 ¥${total.costCny.toFixed(3)}`
       : '估算 ¥0.00';
@@ -381,7 +383,7 @@ function renderWorkerPopover(w, anchorRect) {
         </div>
         <div class="stat-line">
           <span>总计：<strong>${total.jobs} 单</strong> (${total.ok}✓ / ${total.fail}✗) · Tok ${totalTokens} · ${costText}</span>
-          <span class="pill ${rateClass(total.successRate)}" style="padding:0 6px;font-size:10.5px">总胜率 ${totalRateLabel}</span>
+          <span class="pill ${rateClass(total.successRate)}" style="padding:0 6px;font-size:10.5px">总成功率 ${totalRateLabel}</span>
         </div>
       </div>
     </div>

@@ -582,15 +582,16 @@ export class DispatchHub extends EventEmitter {
     }
 
     if (job.status === 'running' && job.assignedWorker) {
+      // 关键修复：必须先标记为 cancelled 再中止子进程，防止 catch 块竞态把手动取消误计入失败率
+      job.status = 'cancelled';
+      job.error = '任务在执行中被手动中止';
+      job.finishedAt = new Date().toISOString();
       const worker = this.workers.get(job.assignedWorker);
       await worker?.cancel(jobId);
       if (worker && worker.activeTaskInfo?.jobId === jobId) {
         worker.activeTaskInfo = null;
       }
       this.lockManager.release(job.cwd, jobId);
-      job.status = 'cancelled';
-      job.error = '任务在执行中被手动中止';
-      job.finishedAt = new Date().toISOString();
       job.deliveryReceipt = this.#buildDeliveryReceipt(job);
       this.#appendJobLog(job, '[HUB] 任务已收到取消指令并终止');
       this.store.upsertJob(job);
